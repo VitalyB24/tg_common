@@ -1,0 +1,102 @@
+"""Shared log-redaction for the personal Telegram bots (single source of truth).
+
+A Telegram API URL embeds the bot token in cleartext
+(https://api.telegram.org/bot<token>/<method>); a requests/urllib3 exception puts
+that URL into its repr and traceback, so a plain ``log.exception(...)`` leaks the
+token straight into bot.log (which is zipped to cloud backup). Installing
+``RedactingFormatter`` on every root handler is the single choke point that masks
+it — plus the bare token and any bot-specific secret via an ``extra`` scrubber
+(e.g. a Postgres password or API-key masker).
+
+Replaces the five copy-pasted (and drifted) ``_RedactingFormatter`` classes that
+used to live in each bot's ``bot.py``. Usage, at import time AFTER the logging
+handlers are configured::
+
+    from tg_logredact import install_redaction            # thin per-bot shim
+    _redact = install_redaction(fmt=LOG_FMT, token=TG_TOKEN)              # token only
+    _redact = install_redaction(fmt=LOG_FMT, token=TG_TOKEN, extra=redact_secrets)
+
+``install_redaction`` returns the composed ``redact(s) -> str`` so existing
+per-call-site ``_redact(...)`` uses keep working from one source. It is idempotent
+and safe to call again — every call RE-installs the redacting formatter, so a
+re-run of a bot's ``_setup_logging`` can never silently regress to a plain
+formatter (the footgun this module was written to remove).
+"""
+from __future__ import annotations
+
+import logging
+import re
+from typing import Callable
+
+# Telegram API URL form: /bot<digits>:<token-chars>. Masked even when the live
+# token string is unknown to the redactor (e.g. a rotated/secondary token).
+_BOT_URL_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")
+
+# Generic shape of ANY Telegram bot token: a bot id (8-12 digits — modern ids
+# exceed 10), a colon, then a 32-40 char secret. BotFather secret length VARIES —
+# the example token in Telegram's own Bot API docs has a 34-char
+# secret, so an exact {35} (and \d{8,10}) silently missed real-world tokens. Masks
+# a *foreign* bare token (e.g. a user pasted another bot's token into a message
+# this bot then logged) — the leak _BOT_URL_RE (URL only) and the own-token
+# literal-replace both miss. The \b anchors + an 8+ digit id and a 32+ char
+# base64url run keep it from matching ordinary "12:34:56" / "id:12345" / ratios.
+_BOT_TOKEN_RE = re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{32,40}\b")
+_TOKEN_MASK = "<redacted-token>"
+
+Redactor = Callable[[object], str]
+
+
+def _mask_any_token(text: str) -> str:
+    """Mask every TG-bot-token-shaped substring. Idempotent: the placeholder is
+    not token-shaped, so re-running (redact() AND the formatter both call this)
+    is a no-op on already-masked text."""
+    return _BOT_TOKEN_RE.sub(_TOKEN_MASK, text)
+
+
+def make_redactor(token: str | None = None,
+                  extra: Callable[[str], str] | None = None) -> Redactor:
+    """Return ``redact(s) -> str``: masks the TG token URL form, the bare own
+    token (if given) AND any foreign bot-token-shaped string, then applies
+    ``extra`` (a bot-specific secret scrubber)."""
+    def redact(s: object) -> str:
+        text = _BOT_URL_RE.sub("/bot<redacted>", str(s))
+        if token:
+            text = text.replace(token, "<redacted>")
+        text = _mask_any_token(text)
+        if extra is not None:
+            text = extra(text)
+        return text
+    return redact
+
+
+class RedactingFormatter(logging.Formatter):
+    """``logging.Formatter`` that runs the fully-formatted record — message, args
+    AND the exc_info traceback — through ``redact``, then masks any leftover
+    foreign bot-token-shaped string. The single choke point covering every
+    handler so no token/secret reaches the log file.
+
+    The trailing :func:`_mask_any_token` pass is what makes this the *universal*
+    choke point: bots that inject a drifted per-bot ``redact`` (some
+    mask only the URL form + their own token) still get
+    foreign bare tokens scrubbed here without changing their subclass."""
+
+    def __init__(self, fmt: str | None = None, *, redact: Redactor,
+                 datefmt: str | None = None) -> None:
+        super().__init__(fmt, datefmt)
+        self._redact = redact
+
+    def format(self, record: logging.LogRecord) -> str:  # noqa: A003
+        return _mask_any_token(self._redact(super().format(record)))
+
+
+def install_redaction(*, fmt: str, token: str | None = None,
+                      extra: Callable[[str], str] | None = None,
+                      logger: logging.Logger | None = None) -> Redactor:
+    """Set a ``RedactingFormatter`` on every handler of ``logger`` (root by
+    default) and return the composed redactor. Idempotent: re-running it (or a
+    bot's ``_setup_logging``) always re-installs the redacting formatter."""
+    redact = make_redactor(token, extra)
+    lg = logger or logging.getLogger()
+    for h in lg.handlers:
+        h.setFormatter(RedactingFormatter(fmt, redact=redact))
+    return redact

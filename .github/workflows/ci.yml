@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Library, not an app: test the oldest supported floor and the
+        # production runtime the bots actually run.
+        python-version: ["3.10", "3.13"]
+    name: py${{ matrix.python-version }}
+    steps:
+      # The checkout directory is the repo name (tg_common) — the tests put
+      # its PARENT on sys.path and `import tg_common` resolves by folder name.
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Lint
+        run: python -m ruff check .
+
+      - name: Tests
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -m pytest tests/ -q

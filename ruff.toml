@@ -1,0 +1,12 @@
+# Lint config for the shared tg_common package. Codifies the audit's ruff
+# invocation so `ruff check .` is reproducible without recalling flags by hand.
+# The ignore set = accepted false-positives for this codebase (facade re-export;
+# per-item try/except = crash-resilience by design; same-iteration closures;
+# etc.). Rationale: _audit_2026-07-16_singlethread.md + memory
+# (feedback_codify_checks_as_linter). Keep in sync across the sibling bots.
+
+extend-exclude = ["**/_rollback-*"]
+
+[lint]
+select = ["F", "E9", "B", "PERF"]
+ignore = ["F401", "F403", "F405", "PERF203", "B023", "B905", "F541", "B007", "PERF401"]

@@ -16,12 +16,18 @@ Usage in bot.py:
 
     # in handle_message:
     if text == "/admin":
-        ADMIN.show_main(chat_id)
+        ADMIN.show_main(chat_id, from_id=msg["from"]["id"])
         return
 
     # in handle_callback, BEFORE answering the callback yourself:
-    if ADMIN.handle_callback(chat_id, msg_id, data, cb_id):
+    if ADMIN.handle_callback(chat_id, msg_id, data, cb_id,
+                             from_id=cb["from"]["id"]):
         return
+
+The owner gate runs on ``from_id`` (the actual sender) when given, else on
+``chat_id`` (fine in private chats, where they are equal). Do NOT put GROUP
+ids into a bot's ENV-whitelist: in a whitelisted group a chat_id-only gate
+would hand the menu to every member — pass from_id at the call sites instead.
 
 The optional buttons (restart / reboot / update) are rendered here but their
 non-adm callbacks (winrb:ask, cliupd:ask) are handled by the owning bot's own
@@ -115,20 +121,28 @@ class AdminMenu:
 
     # ---------- entry points ----------
 
-    def show_main(self, chat_id: int) -> None:
-        if not self.auth.is_env(chat_id):
+    def show_main(self, chat_id: int, *, from_id: int | None = None) -> None:
+        """Render the main menu. ``from_id`` (the sender's user id) is the gated
+        principal when given; None falls back to ``chat_id`` (pre-from_id
+        behavior, safe only in private chats)."""
+        actor = chat_id if from_id is None else from_id
+        if not self.auth.is_env(actor):
             self.send(chat_id,
                       "⛔ /admin доступен только владельцу бота (ENV-whitelist).")
             return
         self.send(chat_id, self._main_text(), reply_markup=self._kb_main())
 
     def handle_callback(self, chat_id: int, msg_id: int,
-                        data: str, cb_id: str) -> bool:
-        """Handle adm:* callbacks. Returns True if it consumed the callback."""
+                        data: str, cb_id: str, *,
+                        from_id: int | None = None) -> bool:
+        """Handle adm:* callbacks. Returns True if it consumed the callback.
+        ``from_id`` (cb["from"]["id"]) is the gated principal when given; None
+        falls back to ``chat_id`` (safe only in private chats)."""
         if not data.startswith("adm:"):
             return False
 
-        if not self.auth.is_env(chat_id):
+        actor = chat_id if from_id is None else from_id
+        if not self.auth.is_env(actor):
             try: self.answer_cb(cb_id, "⛔ Только владельцу")
             except Exception: pass
             return True

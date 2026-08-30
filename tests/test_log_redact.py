@@ -1,6 +1,7 @@
 """Tests for the shared tg_common.log_redact (single-source log redaction)."""
 import logging
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -96,10 +97,15 @@ def test_formatter_masks_foreign_bare_token():
     """The choke-point formatter masks a foreign bare token in the formatted
     record even when the per-bot redact() it was given does NOT (mirrors the
     consumer subclasses whose own _redact lacks the generic
-    pattern — the base formatter must still scrub it)."""
-    # redact() here only handles a URL form, like a drifted per-bot _redact.
-    only_url = make_redactor(None)
-    fmt = RedactingFormatter("%(message)s", redact=only_url)
+    pattern — the base formatter must still scrub it).
+
+    T7 (audit r11): the redact here must be REALLY drifted — URL form only, no
+    generic token pass — so that only the formatter's own outer
+    _mask_any_token() can possibly mask FOREIGN1 (make_redactor(None) already
+    masks bare tokens itself and pinned nothing)."""
+    def drifted(s):
+        return re.sub(r"/bot\d+:[A-Za-z0-9_-]+", "/bot<redacted>", str(s))
+    fmt = RedactingFormatter("%(message)s", redact=drifted)
     rec = logging.LogRecord("t", logging.WARNING, __file__, 1,
                             "incoming: %s", (FOREIGN1,), None)
     out = fmt.format(rec)
@@ -139,6 +145,85 @@ def test_foreign_redaction_is_idempotent():
     r = make_redactor(TOKEN)
     once = r(f"x {FOREIGN1} y")
     assert r(once) == once
+
+
+def test_formatter_redacts_rendered_traceback():
+    """T8: the exc_info traceback is the module's raison d'être (a requests
+    exception repr embeds the token URL) — pin that the rendered traceback is
+    present in the output AND redacted."""
+    r = make_redactor(TOKEN)
+    fmt = RedactingFormatter("%(message)s", redact=r)
+    try:
+        raise RuntimeError(f"boom {URL}")
+    except RuntimeError:
+        ei = sys.exc_info()
+    rec = logging.LogRecord("t", logging.ERROR, __file__, 1, "failed", None, ei)
+    out = fmt.format(rec)
+    assert "RuntimeError" in out and "test_log_redact" in out   # traceback rendered
+    assert TOKEN not in out
+    assert "/bot<redacted>" in out
+
+
+# --- S2: a broken `extra` scrubber must not black out logging ------------------
+
+def test_broken_extra_does_not_black_out_logging():
+    """S2: an `extra` scrubber that raises used to make format() raise for EVERY
+    record — the handler delivered nothing (bot.log goes dark) while stdlib
+    handleError spilled the raw msg/args to stderr. The base redaction (URL +
+    token masking) runs BEFORE extra, so falling back to that text loses only
+    the extra scrub, never the line and never the base masking."""
+    import io
+
+    def boom(s):
+        raise RuntimeError("scrubber broke")
+
+    lg = logging.getLogger("test_broken_extra")
+    lg.propagate = False
+    lg.handlers.clear()
+    stream = io.StringIO()
+    lg.addHandler(logging.StreamHandler(stream))
+    install_redaction(fmt="%(message)s", token=TOKEN, extra=boom, logger=lg)
+    lg.warning("hit %s", URL)
+    out = stream.getvalue()
+    assert "api.telegram.org" in out          # the line REACHED the handler
+    assert TOKEN not in out                   # base masking still applied
+    assert "/bot<redacted>" in out
+
+
+def test_broken_extra_warns_once(caplog):
+    """The broken-scrubber condition is reported loudly — but only once per
+    redactor, not per log line (a hot log path must not double itself)."""
+    def boom(s):
+        raise RuntimeError("scrubber broke")
+
+    r = make_redactor(TOKEN, extra=boom)
+    with caplog.at_level(logging.WARNING, logger="tg-logredact"):
+        assert "/bot<redacted>" in r(f"first {URL}")
+        r("second")
+    warns = [rec for rec in caplog.records if "extra scrubber" in rec.getMessage()]
+    assert len(warns) == 1
+
+
+# --- S5: install_redaction on a handlerless logger must say so ----------------
+
+def test_install_redaction_warns_when_no_handlers(caplog):
+    """S5: with zero handlers install_redaction wraps nothing — a silent no-op
+    that leaves later-attached handlers plain (token reaches the log in clear).
+    It must warn instead of no-opping silently."""
+    lg = logging.getLogger("test_install_no_handlers")
+    lg.handlers.clear()
+    with caplog.at_level(logging.WARNING, logger="tg-logredact"):
+        install_redaction(fmt="%(message)s", token=TOKEN, logger=lg)
+    assert any("no handlers" in rec.getMessage() for rec in caplog.records)
+
+
+def test_install_redaction_no_warning_with_handlers(caplog):
+    lg = logging.getLogger("test_install_with_handler")
+    lg.handlers.clear()
+    lg.addHandler(logging.StreamHandler())
+    with caplog.at_level(logging.WARNING, logger="tg-logredact"):
+        install_redaction(fmt="%(message)s", token=TOKEN, logger=lg)
+    assert not any("no handlers" in rec.getMessage() for rec in caplog.records)
 
 
 def test_redactor_masks_realistic_34char_and_11digit_token():

@@ -28,6 +28,8 @@ import logging
 import re
 from typing import Callable
 
+log = logging.getLogger("tg-logredact")
+
 # Telegram API URL form: /bot<digits>:<token-chars>. Masked even when the live
 # token string is unknown to the redactor (e.g. a rotated/secondary token).
 _BOT_URL_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")
@@ -57,14 +59,28 @@ def make_redactor(token: str | None = None,
                   extra: Callable[[str], str] | None = None) -> Redactor:
     """Return ``redact(s) -> str``: masks the TG token URL form, the bare own
     token (if given) AND any foreign bot-token-shaped string, then applies
-    ``extra`` (a bot-specific secret scrubber)."""
+    ``extra`` (a bot-specific secret scrubber). A raising ``extra`` degrades to
+    the base-masked text (warned once per redactor) — it must never take the
+    whole log line down with it."""
+    warned = [False]
+
     def redact(s: object) -> str:
         text = _BOT_URL_RE.sub("/bot<redacted>", str(s))
         if token:
             text = text.replace(token, "<redacted>")
         text = _mask_any_token(text)
         if extra is not None:
-            text = extra(text)
+            try:
+                text = extra(text)
+            except Exception as e:
+                # Raising out of the formatter loses EVERY record (handleError
+                # spills raw msg/args to stderr instead). The base masking has
+                # already run — degrading to it is the cheap direction.
+                if not warned[0]:
+                    warned[0] = True  # set BEFORE logging → no recursion
+                    log.warning("redact: extra scrubber raised %s — falling "
+                                "back to base redaction (fix the extra "
+                                "callable)", type(e).__name__)
         return text
     return redact
 
@@ -97,6 +113,12 @@ def install_redaction(*, fmt: str, token: str | None = None,
     bot's ``_setup_logging``) always re-installs the redacting formatter."""
     redact = make_redactor(token, extra)
     lg = logger or logging.getLogger()
+    if not lg.handlers:
+        # Wrapping zero handlers is a silent no-op: a handler attached later
+        # logs PLAIN. Warn (via lastResort this lands on stderr) — noisy beats
+        # a cleartext token in bot.log.
+        log.warning("install_redaction: no handlers on %r — nothing wrapped; "
+                    "call AFTER logging setup", lg.name)
     for h in lg.handlers:
         h.setFormatter(RedactingFormatter(fmt, redact=redact))
     return redact

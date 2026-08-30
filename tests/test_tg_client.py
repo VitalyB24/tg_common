@@ -74,6 +74,15 @@ def test_call_success_builds_url_and_payload():
     assert c.call("sendMessage", chat_id=1, text="hi")["result"]["message_id"] == 5
     assert s.calls[0]["url"].endswith("/bot123456789:ZZEaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sendMessage")
     assert s.calls[0]["json"] == {"chat_id": 1, "text": "hi"}
+    assert s.calls[0]["timeout"] == 40      # R4: the HTTP timeout actually reaches post()
+
+
+def test_call_custom_default_timeout_reaches_session():
+    s = _Session(_Resp(200))
+    bot, _ = _make(s)
+    c7 = TgClient(lambda: bot, default_timeout=7, retry_backoff=0)
+    c7.call("m")
+    assert s.calls[0]["timeout"] == 7
 
 
 def test_call_4xx_raises_without_retry():
@@ -104,6 +113,35 @@ def test_call_no_retry_when_disabled():
     with pytest.raises(requests.HTTPError):
         c.call("m")
     assert len(s.calls) == 1
+
+
+def test_call_200_with_invalid_json_retries_as_transient():
+    """R2: a middlebox 200 whose body isn't JSON (proxy HTML) is transient in
+    nature — it must go through the retry ladder like a 5xx, not escape as an
+    undocumented JSONDecodeError after the first attempt."""
+    bad = requests.models.Response()
+    bad.status_code = 200
+    bad._content = b"<html>gateway</html>"
+    s = _Session(bad, _Resp(200, {"ok": True}))
+    _, c = _make(s, transient_retries=1)
+    assert c.call("m")["ok"] is True
+    assert len(s.calls) == 2
+
+
+def test_call_timeout_error_retries():
+    s = _Session(requests.Timeout("t"), _Resp(200, {"ok": True}))
+    _, c = _make(s, transient_retries=1)
+    assert c.call("m")["ok"] is True
+    assert len(s.calls) == 2
+
+
+def test_call_httperror_without_response_is_transient():
+    """An HTTPError carrying no response (raised synthetically or by an odd
+    adapter) has no status to judge by — it goes down the transient path."""
+    s = _Session(requests.HTTPError("boom"), _Resp(200, {"ok": True}))
+    _, c = _make(s, transient_retries=1)
+    assert c.call("m")["ok"] is True
+    assert len(s.calls) == 2
 
 
 # ---- send_message -------------------------------------------------------------
@@ -141,6 +179,56 @@ def test_send_message_dispatches_through_bot_tg():
     assert seen["c"][0] == "sendMessage"
 
 
+def test_send_message_truncation_drops_entities_beyond_cut():
+    """R1: when truncation shortens the text, entities that no longer fit in it
+    entirely (offset+length past the new end) must be dropped — passing them
+    verbatim makes TG reject the whole send with a 400 (no fallback on the
+    send path) and the message is lost."""
+    s = _Session(_Resp(200))
+    bot, c = _make(s)
+    bot._truncate = lambda t: t[:10]
+    ents = [{"type": "bold", "offset": 0, "length": 5},        # fully inside
+            {"type": "underline", "offset": 5, "length": 5},   # ends exactly at cut
+            {"type": "italic", "offset": 8, "length": 5},      # straddles the cut
+            {"type": "code", "offset": 20, "length": 3}]       # fully beyond
+    c.send_message(7, "x" * 30, entities=ents)
+    j = s.calls[0]["json"]
+    assert j["text"] == "x" * 10
+    assert j["entities"] == ents[:2]
+    assert "parse_mode" not in j
+
+
+def test_send_message_untruncated_text_keeps_entities_verbatim():
+    """R1 guard: a text the truncator leaves alone keeps its entities untouched
+    (and entities still suppress parse_mode)."""
+    s = _Session(_Resp(200))
+    bot, c = _make(s)
+    bot._truncate = lambda t: t[:10]
+    ents = [{"type": "bold", "offset": 0, "length": 5}]
+    c.send_message(7, "hello", entities=ents)
+    j = s.calls[0]["json"]
+    assert j["entities"] == ents
+    assert "parse_mode" not in j
+
+
+def test_send_message_applies_truncate():
+    """T10: the outgoing text is what bot._truncate returned — nothing pinned
+    this while the global fixture's _truncate was the identity."""
+    s = _Session(_Resp(200))
+    bot, c = _make(s)
+    bot._truncate = lambda t: "T:" + t[:3]
+    c.send_message(7, "hello")
+    assert s.calls[0]["json"]["text"] == "T:hel"
+
+
+def test_edit_message_applies_truncate():
+    s = _Session(_Resp(200))
+    bot, c = _make(s)
+    bot._truncate = lambda t: "T:" + t[:3]
+    c.edit_message(7, 1, "hello")
+    assert s.calls[0]["json"]["text"] == "T:hel"
+
+
 # ---- edit_message -------------------------------------------------------------
 def test_edit_not_modified_returns_none():
     s = _Session(_Resp(400, text="Bad Request: message is not modified"))
@@ -159,12 +247,31 @@ def test_edit_not_found_falls_back_to_send():
 
 
 def test_edit_fallback_dispatches_through_bot_send_message():
-    """The not-found fallback must go through bot.send_message (patchable surface)."""
+    """The not-found fallback must go through bot.send_message (patchable surface),
+    forwarding the reply_markup too (T11: the markup used to go unasserted)."""
     bot, c = _make(_Session(_Resp(400, text="message can't be edited")))
     called = {}
-    bot.send_message = lambda cid, text, **k: called.setdefault("x", (cid, text)) or {"ok": True}
+    bot.send_message = (lambda cid, text, **k:
+                        called.setdefault("x", (cid, text, k.get("reply_markup")))
+                        or {"ok": True})
     c.edit_message(1, 2, "hello", reply_markup={"k": 1})
-    assert called["x"] == (1, "hello")
+    assert called["x"] == (1, "hello", {"k": 1})
+
+
+def test_edit_unexpected_error_returns_none_and_logs():
+    bot, c = _make(_Session(RuntimeError("db")))
+    assert c.edit_message(1, 2, "x") is None
+    assert any(r[0] == "exception" and "unexpected" in r[1][0]
+               for r in bot.log.records)
+
+
+def test_edit_fallback_send_failure_returns_none_and_logs():
+    s = _Session(_Resp(400, text="message to edit not found"),
+                 requests.ConnectionError("net down"))
+    bot, c = _make(s, transient_retries=0)
+    assert c.edit_message(1, 2, "x") is None
+    assert any(r[0] == "exception" and "fallback" in r[1][0]
+               for r in bot.log.records)
 
 
 def test_edit_other_httperror_returns_none_and_warns():
@@ -189,4 +296,10 @@ def test_resolve_chat_name_assembles_parts():
 
 def test_resolve_chat_name_failure_returns_empty():
     bot, c = _make(_Session(requests.ConnectionError("x")), transient_retries=0)
+    assert c.resolve_chat_name(5) == ""
+
+
+def test_resolve_chat_name_not_ok_returns_empty():
+    s = _Session(_Resp(200, {"ok": False}))
+    _, c = _make(s)
     assert c.resolve_chat_name(5) == ""

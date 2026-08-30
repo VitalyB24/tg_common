@@ -59,7 +59,8 @@ class TgAuth:
         self._blocked_until: dict[int, float]  = {}
         # Number of times each chat has been blocked — drives the exponential
         # backoff so a "wait out the hour, retry" sawtooth attack gets ever
-        # longer windows. Only reset on a successful auth.
+        # longer windows. Only reset on a successful auth (in-process; a bot
+        # restart clears the in-memory ladder — accepted trade-off).
         self._block_count: dict[int, int]      = {}
 
     # ----- persistence -----
@@ -183,11 +184,16 @@ class TgAuth:
             log.warning("startup-notify marker write failed (%s): %s", mp, e)
         return True
 
-    def handle_admin_cmd(self, chat_id: int, text: str) -> str | None:
+    def handle_admin_cmd(self, chat_id: int, text: str, *,
+                         from_id: int | None = None) -> str | None:
         """Handle /whoami and /revoke from an already-authorized chat.
 
         Returns a reply string, or None if the message isn't one of these
         commands. Caller is expected to call this only after is_authorized().
+        ``from_id`` (the sender's user id) is the principal for the /revoke
+        owner gate when given; None falls back to chat_id (safe only in
+        private chats — do NOT put GROUP ids into the ENV-whitelist of a bot
+        that doesn't pass from_id, or every member would pass the gate).
         """
         if not text:
             return None
@@ -206,8 +212,9 @@ class TgAuth:
                     f"Доступ: {src}")
 
         if head == "/revoke":
+            actor = chat_id if from_id is None else from_id
             with self._lock:
-                if chat_id not in self.env_whitelist:
+                if actor not in self.env_whitelist:
                     return "⛔ /revoke доступен только владельцу бота (ENV-whitelist)."
 
             if len(parts) < 2:

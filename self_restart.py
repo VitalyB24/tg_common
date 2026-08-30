@@ -23,12 +23,21 @@ def build_self_restart_ps_cmd(ps1_path, notify_chat_id, *,
                               emit_return_value: bool = False) -> str:
     """Return the PowerShell -Command string that detached-spawns `ps1_path`.
 
+    Raises ValueError if `notify_chat_id` isn't numeric or if `ps1_path`
+    contains a quote — either would silently produce a command with PS parse
+    errors, and the restart would never fire.
+
     emit_return_value=True appends a tail that surfaces the
     WMI Create ReturnValue (0 = ok) on stdout AND as the exit code, so a
     caller checking returncode catches a failed Create even though the outer
     powershell itself exits 0.
     """
     nid = int(notify_chat_id)
+    if "'" in str(ps1_path) or '"' in str(ps1_path):
+        # Either quote breaks the quoted -File argument / the single-quoted PS
+        # string around it → 3 parse errors, silent no-op restart. Refuse
+        # loudly at build time (same posture as the int() coercion above).
+        raise ValueError(f"ps1_path must not contain quotes: {ps1_path!r}")
     create = (
         "([wmiclass]'Win32_Process').Create("
         "'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "

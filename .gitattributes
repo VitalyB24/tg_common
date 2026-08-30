@@ -1,0 +1,4 @@
+# Make the all-LF index an invariant of the REPO, not of the clone's
+# core.autocrlf setting (the whole index is i/lf today — keep it that way).
+* text=auto
+*.py text eol=lf

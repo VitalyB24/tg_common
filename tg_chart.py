@@ -33,7 +33,11 @@ GRID = "#e1e0d9"         # hairline gridlines
 
 def bar(labels: list[str], values: list[float], title: str,
         subtitle: str = "", *, color: str = SERIES1) -> bytes:
-    """Vertical single-series bar chart -> PNG bytes (in memory)."""
+    """Vertical single-series bar chart -> PNG bytes (in memory).
+    Raises ValueError on empty `values` — nothing to chart (the caller shows
+    its own «нет данных» text instead)."""
+    if not values:
+        raise ValueError("bar(): empty values — nothing to chart")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt

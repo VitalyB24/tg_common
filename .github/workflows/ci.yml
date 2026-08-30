@@ -8,11 +8,19 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # The suite takes ~30s; 10 min is a ×20 margin. Without it a hung pip/network
+    # burns the default 360-minute ceiling of billable private-repo minutes.
+    timeout-minutes: 10
     strategy:
+      # Let both legs finish: a leg-specific failure must not cancel the other
+      # one, or the run can't answer "broken on one leg only, or everywhere?".
+      fail-fast: false
       matrix:
-        # Library, not an app: test the oldest supported floor and the
-        # production runtime the bots actually run.
-        python-version: ["3.10", "3.13"]
+        # Library, not an app: test the supported floor and the production
+        # runtime. 3.12 is the system Python of Ubuntu 24.04 LTS — the
+        # realistic target of the dormant VPS migration; 3.13 is what the
+        # bots actually run in production.
+        python-version: ["3.12", "3.13"]
     name: py${{ matrix.python-version }}
     steps:
       # The checkout directory is the repo name (tg_common) — the tests put

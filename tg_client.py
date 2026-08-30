@@ -43,8 +43,9 @@ class TgClient:
                  transient_retries: int = 1, retry_backoff: float = 0.5) -> None:
         """``bot_ref()`` returns the live bot module (resolved per call → honours
         monkeypatch). ``transient_retries`` = extra attempts after the first on a
-        5xx / connection / timeout failure (0 disables); a 4xx always raises
-        immediately. ``default_timeout`` is the HTTP timeout for ``session.post``."""
+        5xx / connection / timeout / non-JSON-200 failure (0 disables); a 4xx
+        always raises immediately. ``default_timeout`` is the HTTP timeout for
+        ``session.post``."""
         self._bot_ref = bot_ref
         self._default_timeout = default_timeout
         self._transient_retries = transient_retries
@@ -52,8 +53,9 @@ class TgClient:
 
     def call(self, method: str, **payload: Any) -> dict:
         """POST a Telegram method. Retries on a transient (5xx / connection /
-        timeout) failure with a fixed backoff; a 4xx is deterministic and raises
-        immediately so the caller's fallback (e.g. parse_mode strip) can run."""
+        timeout / 200-with-non-JSON-body) failure with a fixed backoff; a 4xx is
+        deterministic and raises immediately so the caller's fallback (e.g.
+        parse_mode strip) can run."""
         b = self._bot_ref()
         url = f"https://api.telegram.org/bot{b.TG_TOKEN}/{method}"
         attempts = self._transient_retries + 1
@@ -70,6 +72,10 @@ class TgClient:
                 last = e
             except (requests.ConnectionError, requests.Timeout) as e:
                 last = e
+            except requests.JSONDecodeError as e:
+                # A 200 whose body isn't JSON (middlebox/proxy HTML) is
+                # transient in nature — retry it like a 5xx.
+                last = e
             if i + 1 < attempts:
                 time.sleep(self._retry_backoff)
         assert last is not None
@@ -81,13 +87,27 @@ class TgClient:
                      entities: list[dict[str, Any]] | None = None) -> dict:
         """sendMessage with HTML, truncation and preview off. ``entities`` (e.g. a
         server-side ``text_mention``) is authoritative — when given, parse_mode is
-        dropped (you can't combine them). ``reply_to`` links the message but still
-        sends if the target is gone (allow_sending_without_reply)."""
+        dropped (you can't combine them), and entities that no longer fit a
+        truncated text entirely are dropped (TG would 400 the whole send
+        otherwise). ``reply_to`` links the message but still sends if the target
+        is gone (allow_sending_without_reply)."""
         b = self._bot_ref()
-        payload: dict[str, Any] = {"chat_id": chat_id, "text": b._truncate(text),
+        truncated = b._truncate(text)
+        payload: dict[str, Any] = {"chat_id": chat_id, "text": truncated,
                                    "disable_web_page_preview": True}
         if entities is not None:
-            payload["entities"] = entities
+            if truncated != text:
+                # An entity reaching past the truncated end makes TG reject the
+                # WHOLE send with a 400 (and the send path has no fallback).
+                kept = [e for e in entities
+                        if e.get("offset", 0) + e.get("length", 0) <= len(truncated)]
+                if len(kept) != len(entities):
+                    b.log.warning("send_message: dropped %d/%d entities beyond "
+                                  "the truncated text",
+                                  len(entities) - len(kept), len(entities))
+                payload["entities"] = kept
+            else:
+                payload["entities"] = entities
         else:
             payload["parse_mode"] = "HTML"
         if reply_markup is not None:

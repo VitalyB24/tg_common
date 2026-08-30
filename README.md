@@ -40,9 +40,10 @@ no packaging, no submodules.
 
 - This repo is the **single source of truth**. Bots never fork or edit their
   shims' target; fixes land here first.
-- A consumer ships a verbatim snapshot in `vendor/tg_common/`, guarded
-  by its `tools/check_vendor.py` (drift fails CI). After changing this package,
-  run that bot's `check_vendor.py --apply` and commit the refreshed snapshot.
+- Consumers pull, they don't fork: after a change lands here, `git pull` the
+  sibling clone on the bot machine and restart the affected bots.
+  a consumer's CI checks this repository out into its workspace, so its
+  checks always run against the package's own repository.
 
 ## Development
 
@@ -59,3 +60,7 @@ atomic JSON writes surviving crashes, chart rendering without a display).
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
+
+## Author
+
+Vitali Butkevich — [LinkedIn](https://www.linkedin.com/in/vitalybutkevich)

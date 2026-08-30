@@ -16,7 +16,7 @@ English version: [README.md](README.md)
 | `tg_client` | HTTP-транспорт Bot API: пул `requests.Session`, ретраи, обрезка сообщений |
 | `log_redact` | Форматтер логов, вычищающий токены и секреты из строк |
 | `tg_chart` | PNG-бары для отправки в чат (matplotlib, лениво) |
-| `self_restart` | Сборка detached-команды самоперезапуска (WMI `Win32_Process.Create`) для Windows |
+| `self_restart` | Кирпичики самоперезапуска для обеих платформ: сборка Windows-команды (WMI `Win32_Process.Create`) + запись/чтение маркера рестарта для POSIX-запуска под супервизором (systemd `Restart=always`) |
 | `tg_util` | Мелкие общие хелперы: tag-безопасная обрезка, атомарная запись JSON, генерация токенов |
 
 ## Как боты его подключают
@@ -27,10 +27,10 @@ English version: [README.md](README.md)
 просто расположение:
 
 ```
-C:\bots\
-├── tg_common\          ← клон этого репо (имя папки должно остаться tg_common)
-├── some-bot\
-└── another-bot\
+bots/                   ← любая родительская папка: ~/bots, /srv/bots, C:\bots, …
+├── tg_common/          ← клон этого репо (имя папки должно остаться tg_common)
+├── some-bot/
+└── another-bot/
 ```
 
 Клонируй репо **рядом с папками ботов** — и все боты его подхватят; без

@@ -16,7 +16,7 @@ Pure Python, stdlib-first; one hard dependency (`requests`), one lazy one
 | `tg_client` | HTTP transport for the Bot API: pooled `requests.Session`, retries, message truncation |
 | `log_redact` | Logging formatter that scrubs bot tokens and secrets out of log lines |
 | `tg_chart` | PNG bar charts for chat delivery (matplotlib, lazily imported) |
-| `self_restart` | Detached self-restart command builder (WMI `Win32_Process.Create`) so a bot can restart itself on Windows |
+| `self_restart` | Self-restart building blocks for both platforms: the Windows command builder (WMI `Win32_Process.Create`) + the POSIX restart-marker write/consume for supervised runs (systemd `Restart=always`) |
 | `tg_util` | Small shared helpers: tag-aware truncation, atomic JSON writes, token generation |
 
 ## How the bots consume it
@@ -27,10 +27,10 @@ put that folder on `sys.path`, and alias themselves to the shared
 implementation. So deployment is just placement:
 
 ```
-C:\bots\
-├── tg_common\          ← clone of this repo (the folder name must stay tg_common)
-├── some-bot\
-└── another-bot\
+bots/                   ← any parent folder: ~/bots, /srv/bots, C:\bots, …
+├── tg_common/          ← clone of this repo (the folder name must stay tg_common)
+├── some-bot/
+└── another-bot/
 ```
 
 Clone this repo as a **sibling of the bot folders** and every bot picks it up —

@@ -1,4 +1,5 @@
-"""Tests for tg_common.self_restart.build_self_restart_ps_cmd (G9)."""
+"""Tests for tg_common.self_restart: the Windows PS command builder (G9) and
+the POSIX restart-marker round-trip."""
 import os
 import sys
 
@@ -6,7 +7,9 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from tg_common.self_restart import build_self_restart_ps_cmd
+from tg_common.self_restart import (build_self_restart_ps_cmd,
+                                    consume_restart_marker,
+                                    write_restart_marker)
 
 
 def test_path_is_quoted_even_with_spaces():
@@ -59,3 +62,58 @@ def test_single_quote_in_path_raises_instead_of_silent_breakage():
 def test_double_quote_in_path_raises_instead_of_silent_breakage():
     with pytest.raises(ValueError):
         build_self_restart_ps_cmd('C:\\bots\\evil"dir\\r.ps1', 555)
+
+
+# ---- POSIX restart marker: write → (supervisor restart) → consume -------------
+
+def test_marker_roundtrip_and_deletes(tmp_path):
+    p = tmp_path / "restart_notify.json"
+    write_restart_marker(p, 555)
+    assert consume_restart_marker(p) == 555
+    assert not p.exists()
+
+
+def test_marker_negative_group_chat_id(tmp_path):
+    p = tmp_path / "m.json"
+    write_restart_marker(p, -1001234567890)
+    assert consume_restart_marker(p) == -1001234567890
+
+
+def test_marker_zero_means_no_notify(tmp_path):
+    # NotifyChatId 0 = "restart without a notice" on Windows; same contract here.
+    p = tmp_path / "m.json"
+    write_restart_marker(p, 0)
+    assert consume_restart_marker(p) is None
+    assert not p.exists()
+
+
+def test_marker_float_id_pins_int_coercion(tmp_path):
+    p = tmp_path / "m.json"
+    write_restart_marker(p, 555.9)
+    assert consume_restart_marker(p) == 555
+
+
+def test_marker_non_numeric_id_raises_not_writes(tmp_path):
+    p = tmp_path / "m.json"
+    with pytest.raises(ValueError):
+        write_restart_marker(p, "1; rm -rf /")
+    assert not p.exists()
+
+
+def test_consume_missing_marker_is_none(tmp_path):
+    assert consume_restart_marker(tmp_path / "absent.json") is None
+
+
+def test_consume_corrupt_marker_deletes_and_returns_none(tmp_path):
+    """A torn/foreign marker must not survive to re-fire on every later start."""
+    p = tmp_path / "m.json"
+    p.write_text("{not json", encoding="utf-8")
+    assert consume_restart_marker(p) is None
+    assert not p.exists()
+
+
+def test_consume_bom_marker_tolerated(tmp_path):
+    p = tmp_path / "m.json"
+    p.write_bytes(b'\xef\xbb\xbf{"notify_chat_id": 42}')
+    assert consume_restart_marker(p) == 42
+    assert not p.exists()

@@ -92,9 +92,9 @@ class RedactingFormatter(logging.Formatter):
     handler so no token/secret reaches the log file.
 
     The trailing :func:`_mask_any_token` pass is what makes this the *universal*
-    choke point: bots that inject a drifted per-bot ``redact`` (some
-    mask only the URL form + their own token) still get
-    foreign bare tokens scrubbed here without changing their subclass."""
+    choke point: a consumer that injects a drifted per-bot ``redact`` (some
+    mask only the URL form plus their own token) still gets foreign bare tokens
+    scrubbed here without changing its subclass."""
 
     def __init__(self, fmt: str | None = None, *, redact: Redactor,
                  datefmt: str | None = None) -> None:

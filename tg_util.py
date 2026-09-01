@@ -47,7 +47,7 @@ def callback_message_or_ack(cb, ack) -> dict | None:
     Returns the `message` dict when present; otherwise calls `ack(cb_id)` (the
     bot's own answer_callback) and returns None — the caller returns on None. The
     caller still extracts chat_id/message_id from the returned dict its own way
-    (bots differ: some use [] indexing, some use .get with a None-guard)."""
+    (consumers differ: some use [] indexing, some .get with a None-guard)."""
     msg = cb.get("message") if isinstance(cb, dict) else None
     if not msg:
         ack((cb or {}).get("id", "") if isinstance(cb, dict) else "")

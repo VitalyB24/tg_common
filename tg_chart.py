@@ -16,7 +16,7 @@ matplotlib is imported lazily inside bar() so bot startup and test suites never
 pay its import cost. Host bots reach this module through a local tg_chart.py
 shim (same sys.modules pattern as tg_auth / tg_admin / tg_logredact).
 
-Typical use: a monthly-totals bar chart rendered from a chat menu.
+Typical use: a monthly-totals bar chart rendered on demand from a chat menu.
 """
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
 """Tests for tg_common.tg_client.TgClient — the shared transport extracted from
 the consumers whose Bot-API layer is genuinely identical — some fully, some
-only partially (tg/send/answer; edit/resolve stay bespoke)."""
+only for tg/send/answer, keeping their own edit/resolve."""
 import os
 import sys
 import types

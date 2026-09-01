@@ -5,20 +5,22 @@ a 2-attempt transient-retry policy, a thin ``send_message``, an ``edit_message``
 with a not-modified→None / not-found→send fallback, ``answer_callback`` and
 ``resolve_chat_name``. ``TgClient`` is that layer, extracted once.
 
-USED BY the consumers whose transport is GENUINELY identical (some fully,
-some partially: tg/send/answer here, but their edit/resolve stay
-bespoke for MESSAGE_ID_INVALID and group-title handling). Bots with
-*load-bearing* divergence deliberately keep their own transport rather than be
+USED BY the consumers whose transport is GENUINELY identical; a consumer may
+also adopt it partially — tg/send/answer from here, its own edit/resolve where
+MESSAGE_ID_INVALID or group-title handling needs custom logic. A consumer with
+*load-bearing* divergence deliberately keeps its own transport rather than be
 forced through a flag for every difference (that would be parameter-sprawl,
-not simplification):
-  * streamer  — live-stream split sender, media groups, exponential/429 retry,
-                and NO edit→send fallback (editing a live bubble).
-  * broadcast — send_message does 429 flood-control + parse_mode-strip retry and
-                returns None on failure (its resilience lives in send, not tg).
-  * runner    — tg() never raises: 429 flood-retry ladder + non-JSON (proxy 502
-                HTML) degraded to {ok:False}, callers judge by r.get("ok").
-  * job-driver— threads a per-call HTTP timeout into send/edit so a TG outage
-                can't stall the pg_restore stdout-drain thread.
+not simplification). Divergences seen so far:
+  * a live-stream sender — message splitting, media groups, exponential/429
+    retry, and NO edit→send fallback (it edits a live bubble).
+  * a high-volume broadcaster — send_message does 429 flood-control plus a
+    parse_mode-strip retry and returns None on failure (its resilience lives in
+    send, not tg).
+  * an unattended runner — tg() never raises: a 429 flood-retry ladder, and
+    non-JSON (a proxy 502 HTML page) degraded to {ok:False} so callers judge by
+    r.get("ok").
+  * a long-job driver — threads a per-call HTTP timeout into send/edit so a
+    Telegram outage cannot stall the thread draining a subprocess's stdout.
 
 MONKEYPATCH CONTRACT (load-bearing): the per-bot test suites patch ``bot._SESSION``
 / ``bot.tg`` / ``bot.send_message`` and expect every cross-call to honour the

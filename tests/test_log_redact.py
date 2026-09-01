@@ -95,9 +95,9 @@ def test_redactor_masks_foreign_token_without_own_token():
 
 def test_formatter_masks_foreign_bare_token():
     """The choke-point formatter masks a foreign bare token in the formatted
-    record even when the per-bot redact() it was given does NOT (mirrors the
-    consumer subclasses whose own _redact lacks the generic
-    pattern — the base formatter must still scrub it).
+    record even when the per-bot redact() it was given does NOT (mirrors a
+    consumer subclass whose own _redact lacks the generic pattern — the base
+    formatter must still scrub it).
 
     T7 (audit r11): the redact here must be REALLY drifted — URL form only, no
     generic token pass — so that only the formatter's own outer

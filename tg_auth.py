@@ -18,8 +18,7 @@ Typical usage in handle_message:
         else:
             # Never log the /auth argument: a denied text here can be an
             # almost-right (or right-but-still-locked) code, and bot.log ships to
-            # a cloud backup. Mask it (consumers
-            # all do this).
+            # a cloud backup. Mask it (every consumer does).
             logged = "/auth ***" if raw_text.startswith("/auth") else raw_text
             log.warning("Denied chat_id=%s text=%r", chat_id, logged)
         return

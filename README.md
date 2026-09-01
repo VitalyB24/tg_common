@@ -37,12 +37,12 @@ no packaging, no submodules.
 
 ## Rules for consumers
 
-- This repo is the **single source of truth**. Bots never fork or edit their
-  shims' target; fixes land here first.
-- Consumers pull, they don't fork: after a change lands here, `git pull` the
-  sibling clone on the bot machine and restart the affected bots.
-  a consumer's CI checks this repository out into its workspace, so its
-  checks always run against the package's own repository.
+- This repo is the **single source of truth**. A consumer never forks it and
+  never edits the file its shim points at; fixes land here first.
+- Consumers pull, they don't fork: once a change lands here, `git pull` the
+  sibling clone on the target machine and restart whatever uses it.
+- CI on the consumer side should check this repository out into its workspace,
+  so its checks always run against the package's own repository rather than a copy.
 
 ## Development
 
@@ -52,9 +52,10 @@ python -m pytest tests/ -q
 python -m ruff check .
 ```
 
-The tests cover the edge cases that audits of this package turned up
-(bytes-compare auth against non-ASCII probes, redaction of tokens in tracebacks,
-atomic JSON writes surviving crashes, chart rendering without a display).
+The tests cover the edge cases that earlier audits turned up: auth comparing
+encoded bytes so a non-ASCII code cannot break the check, tokens redacted from
+tracebacks, JSON written atomically so a crash leaves no half-file, and charts
+rendered on a machine with no display.
 
 ## License
 

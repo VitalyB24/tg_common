@@ -3,7 +3,6 @@
 Русская версия: [README.ru.md](README.ru.md)
 
 The shared runtime package behind a fleet of personal Telegram bots.
-
 Pure Python, stdlib-first; one hard dependency (`requests`), one lazy one
 (`matplotlib`, imported only inside the chart call).
 

@@ -18,8 +18,9 @@ FOREIGN1 = "1234567890:ZZHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 FOREIGN2 = "987654321:ZZ-other_Token000000000000000000000"
 # Canonical-length token: 11-digit id + 34-char secret — the shapes the old exact
 # {35} / \d{8,10} pattern silently MISSED (the audit hole this fix closes). The
-# secret is deliberately low-entropy: a doc-example token here trips GitHub's
-# secret scanning even though it was never live.
+# redactor matches on shape alone, so the secret need not carry the real "AA"
+# prefix — and must not: any AA-prefixed 34-char string here, even a synthetic
+# one, trips GitHub's secret scanning on every edit of this line.
 FOREIGN_34 = "13579246801:ZZHccccccccccccccccccccccccccccccc"
 
 

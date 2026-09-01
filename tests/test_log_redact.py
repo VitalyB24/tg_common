@@ -17,7 +17,9 @@ URL = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 FOREIGN1 = "1234567890:ZZHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 FOREIGN2 = "987654321:ZZ-other_Token000000000000000000000"
 # Canonical-length token: 11-digit id + 34-char secret — the shapes the old exact
-# {35} / \d{8,10} pattern silently MISSED (the audit hole this fix closes).
+# {35} / \d{8,10} pattern silently MISSED (the audit hole this fix closes). The
+# secret is deliberately low-entropy: a doc-example token here trips GitHub's
+# secret scanning even though it was never live.
 FOREIGN_34 = "13579246801:ZZHccccccccccccccccccccccccccccccc"
 
 

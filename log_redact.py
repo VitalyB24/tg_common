@@ -36,8 +36,8 @@ _BOT_URL_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")
 
 # Generic shape of ANY Telegram bot token: a bot id (8-12 digits — modern ids
 # exceed 10), a colon, then a 32-40 char secret. BotFather secret length VARIES —
-# the example token in Telegram's own Bot API docs has a 34-char
-# secret, so an exact {35} (and \d{8,10}) silently missed real-world tokens. Masks
+# the example token in Telegram's own Bot API docs has a 34-char secret, so an
+# exact {35} (and \d{8,10}) silently missed real-world tokens. Masks
 # a *foreign* bare token (e.g. a user pasted another bot's token into a message
 # this bot then logged) — the leak _BOT_URL_RE (URL only) and the own-token
 # literal-replace both miss. The \b anchors + an 8+ digit id and a 32+ char

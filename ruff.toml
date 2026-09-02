@@ -7,6 +7,9 @@
 
 extend-exclude = ["**/_rollback-*"]
 
+# The floor the code is written for: 3.12 idioms are allowed, nothing newer.
+target-version = "py312"
+
 [lint]
 select = ["F", "E9", "B", "PERF"]
 ignore = ["F401", "F403", "F405", "PERF203", "B023", "B905", "F541", "B007", "PERF401"]

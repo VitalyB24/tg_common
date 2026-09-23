@@ -172,18 +172,30 @@ function Send-BotMessage($Entry, [int64]$ChatId, [string]$Text, $ReplyMarkup, $L
     } catch { & $Log ("notify failed for chat " + $ChatId + ": " + $_) }
 }
 
+function Get-FingerprintCopyPath($Entry) {
+    # The copy Reset-KeyboardFingerprints takes before rewriting the file; it lives
+    # next to the file and Remove-FingerprintCopy drops it after a confirmed start.
+    if (-not $Entry.fingerprint_file) { return $null }
+    return ((Join-Path $Entry.dir $Entry.fingerprint_file) + '.bak')
+}
+
 function Reset-KeyboardFingerprints($Entry, $Log) {
     # A bot that pushes its reply keyboard on start only when the stored fingerprint
     # changed: drop the owners' entries while the bot is stopped, so the next start
     # re-docks their menu. Written without a BOM: a BOM makes the file unreadable
-    # for the bot, and an unreadable file means a push to everyone.
+    # for the bot, and an unreadable file means a push to everyone. A copy of the
+    # file is taken first: a failed rewrite puts it back, a confirmed start of the
+    # bot removes it (Remove-FingerprintCopy).
     if (-not $Entry.fingerprint_file) { return }
     $path = Join-Path $Entry.dir $Entry.fingerprint_file
     if (-not (Test-Path -LiteralPath $path)) { & $Log 'no fingerprint file - nothing to reset'; return }
+    $copy = Get-FingerprintCopyPath $Entry
+    $copied = $false
     try {
         $text = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
         $data = $text | ConvertFrom-Json
-        Copy-Item -LiteralPath $path -Destination ($path + '.bak') -Force
+        Copy-Item -LiteralPath $path -Destination $copy -Force
+        $copied = $true
         $removed = 0
         foreach ($cid in Get-OwnerChatIds $Entry) {
             $key = [string]$cid
@@ -192,7 +204,24 @@ function Reset-KeyboardFingerprints($Entry, $Log) {
         $json = $data | ConvertTo-Json -Depth 10
         [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding($false)))
         & $Log ("fingerprint reset: removed " + $removed + " owner entries")
-    } catch { & $Log ("fingerprint reset failed: " + $_) }
+    } catch {
+        & $Log ("fingerprint reset failed: " + $_)
+        if ($copied) {
+            try { Copy-Item -LiteralPath $copy -Destination $path -Force; & $Log 'fingerprint file put back from the copy' }
+            catch { & $Log ("fingerprint file not put back: " + $_) }
+        }
+    }
+}
+
+function Remove-FingerprintCopy($Entry, [bool]$StartConfirmed, $Log) {
+    # The copy has served its purpose once the restarted bot is confirmed running.
+    # It stays when the start is not confirmed, so a broken file can still be put
+    # back by hand.
+    $copy = Get-FingerprintCopyPath $Entry
+    if (-not $copy -or -not (Test-Path -LiteralPath $copy)) { return }
+    if (-not $StartConfirmed) { & $Log 'fingerprint copy kept: the start is not confirmed'; return }
+    try { Remove-Item -LiteralPath $copy -Force; & $Log 'fingerprint copy removed' }
+    catch { & $Log ("fingerprint copy not removed: " + $_) }
 }
 
 function Write-TaskState($Entry, $Log) {

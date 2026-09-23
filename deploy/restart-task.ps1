@@ -13,7 +13,8 @@
 # leftovers, start, wait for the new process, task state and log tail.
 # -Redock re-attaches the owners' bottom reply keyboard after the start: a bot
 # with "redock": "send" gets a notice with its keyboard, one with
-# "redock": "fingerprint" gets its fingerprint file reset while stopped.
+# "redock": "fingerprint" gets its fingerprint file reset while stopped (the
+# copy taken before the reset is removed once the new process is confirmed).
 
 param(
     [string[]]$Bot,
@@ -90,6 +91,7 @@ foreach ($n in $names) {
     } else {
         Log 'WARN: no bot process after ~60s (a launcher waiting for the network, or a start failure - see the log tail)'
     }
+    if ($Redock -and $e.redock -eq 'fingerprint') { Remove-FingerprintCopy $e ($p.Count -gt 0) ${function:Log} }
     Write-TaskState $e ${function:Log}
     if ($Redock -and $e.redock -eq 'send' -and $p.Count -gt 0) {
         Start-Sleep -Seconds 3

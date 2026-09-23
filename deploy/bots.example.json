@@ -1,0 +1,29 @@
+{
+  "_comment": "Copy to <folder above tg_common>/bots.json (or point TG_BOTS_MANIFEST at it). Keys of 'bots' are the bot folder names; every script takes one with -Bot. 'python' is the interpreter folder (optional: PATH otherwise).",
+  "python": "C:\\Python313",
+  "bots": {
+    "some-bot": {
+      "dir": "C:\\bots\\some-bot",
+      "task": "SomeBotTelegramBot",
+      "description": "Some bot (SYSTEM, AtStartup)",
+      "env": { "token": "SOME_TG_TOKEN", "chat_id": "SOME_TG_CHAT_ID", "auth_code": "SOME_TG_AUTH_CODE" },
+      "env_sync": [ "SOME_TG_TOKEN", "SOME_TG_CHAT_ID", "SOME_TG_AUTH_CODE" ],
+      "launcher": { "type": "pythonw" },
+      "redock": "send",
+      "keyboard_python": "import json, keyboards; print(json.dumps(keyboards.kb_main(is_admin=True)))",
+      "notify": { "back_online": "Back online - restart complete.", "waiting": "Restart in progress - waiting." }
+    },
+    "another-bot": {
+      "dir": "C:\\bots\\another-bot",
+      "task": "AnotherBotTelegramBot",
+      "env": { "token": "ANOTHER_TG_TOKEN", "chat_id": "ANOTHER_TG_CHAT_ID", "auth_code": "ANOTHER_TG_AUTH_CODE" },
+      "env_require": [ "ANOTHER_TG_TOKEN", "ANOTHER_TG_CHAT_ID", "ANOTHER_TG_AUTH_CODE", "ANOTHER_API_KEY" ],
+      "launcher": { "type": "cmd", "file": "start-bot.cmd" },
+      "busy_flag": "bot-busy.flag",
+      "child_processes": [ "worker.exe" ],
+      "redock": "fingerprint",
+      "fingerprint_file": "kb_fingerprints.json",
+      "notify": { "back_online": "Back online - restart complete." }
+    }
+  }
+}

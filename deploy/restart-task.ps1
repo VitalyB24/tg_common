@@ -1,0 +1,100 @@
+# restart-task.ps1 -Bot <name>[,<name>...] | -All  [-Redock] [-NoCompile]
+#
+# Human-driven restart of one or more bots after a code change. The tasks run
+# as SYSTEM, so administrator rights are needed: started without them the
+# script re-launches itself elevated (one UAC prompt) and prints the report the
+# elevated run wrote to -ReportFile, since that window's output is not visible
+# to the caller.
+#
+# Per bot: a syntax check of bot.py (a broken file must not take a working bot
+# down); the task is looked up first and the bot is left alone when it is
+# missing (never leave a bot dead with no way to relaunch it); the busy flag,
+# if the manifest names one, is honoured up to -BusyWaitSeconds; stop, kill
+# leftovers, start, wait for the new process, task state and log tail.
+# -Redock re-attaches the owners' bottom reply keyboard after the start: a bot
+# with "redock": "send" gets a notice with its keyboard, one with
+# "redock": "fingerprint" gets its fingerprint file reset while stopped.
+
+param(
+    [string[]]$Bot,
+    [switch]$All,
+    [switch]$Redock,
+    [switch]$NoCompile,
+    [int]$BusyWaitSeconds = 120,
+    [string]$Manifest,
+    [string]$ReportFile,
+    [switch]$NoElevate
+)
+
+$ErrorActionPreference = 'Continue'
+. "$PSScriptRoot\_common.ps1"
+
+$m = Read-Manifest (Get-ManifestPath $Manifest)
+# Invoked with -File, "-Bot a,b" arrives as one string: split it here.
+if ($All) { $names = Get-BotNames $m }
+else { $names = @($Bot | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+if ($names.Count -eq 0) { throw 'give -Bot <name>[,<name>] or -All' }
+foreach ($n in $names) { [void](Get-BotEntry $m $n) }   # fail on a typo before touching anything
+
+if (-not (Test-Admin)) {
+    if ($NoElevate) { throw 'administrator rights are required (the tasks run as SYSTEM)' }
+    if (-not $ReportFile) {
+        $ReportFile = Join-Path $env:TEMP ('tg-restart-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
+    }
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', ('"' + $PSCommandPath + '"'),
+                 '-ReportFile', ('"' + $ReportFile + '"'), '-NoElevate', '-BusyWaitSeconds', $BusyWaitSeconds)
+    if ($All) { $argList += '-All' } else { $argList += @('-Bot', ($names -join ',')) }
+    if ($Redock) { $argList += '-Redock' }
+    if ($NoCompile) { $argList += '-NoCompile' }
+    if ($Manifest) { $argList += @('-Manifest', ('"' + $Manifest + '"')) }
+    # Hidden: a visible console invites a click, and a console in QuickEdit
+    # selection mode blocks every write of the script until Esc is pressed.
+    # The report file carries the output anyway.
+    Start-Process -FilePath powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList $argList
+    if (Test-Path -LiteralPath $ReportFile) { Get-Content -LiteralPath $ReportFile }
+    else { Write-Host 'no report written (UAC declined or the elevated run failed early)' }
+    exit
+}
+
+function Log($msg) {
+    $line = '{0} {1}' -f (Get-Date -Format 'HH:mm:ss'), $msg
+    Write-Host $line
+    if ($ReportFile) { Add-Content -Path $ReportFile -Value $line -Encoding utf8 }
+}
+
+Log ("elevated as " + (whoami))
+foreach ($n in $names) {
+    $e = Get-BotEntry $m $n
+    Log ("=== " + $n + " (" + $e.task + ") ===")
+    if (-not $NoCompile) {
+        $py = Get-PythonExe $m 'python.exe'
+        & $py -m py_compile (Join-Path $e.dir 'bot.py') 2>&1 | ForEach-Object { Log ('  ' + $_) }
+        if ($LASTEXITCODE -ne 0) { Log 'SYNTAX CHECK FAILED - bot left running on the old code'; continue }
+        Log 'syntax OK'
+    }
+    $task = Get-ScheduledTask -TaskName $e.task -ErrorAction SilentlyContinue
+    if (-not $task) { Log ('ABORT: task ' + $e.task + ' not found - not killing anything'); continue }
+    Wait-BotIdle $e $BusyWaitSeconds ${function:Log}
+    Log 'stopping task'
+    Stop-ScheduledTask -TaskName $e.task -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    Stop-BotProcs $e ${function:Log}
+    if ($Redock -and $e.redock -eq 'fingerprint') { Reset-KeyboardFingerprints $e ${function:Log} }
+    Start-Sleep -Seconds 1
+    Log 'starting task'
+    Start-ScheduledTask -TaskName $e.task -ErrorAction SilentlyContinue
+    $p = @(Wait-BotProc $e)
+    if ($p.Count -gt 0) {
+        $first = $p | Select-Object -First 1
+        Log ('OK new PID(s): ' + (($p | ForEach-Object { $_.ProcessId }) -join ',') + ' started ' + $first.CreationDate)
+    } else {
+        Log 'WARN: no bot process after ~60s (a launcher waiting for the network, or a start failure - see the log tail)'
+    }
+    Write-TaskState $e ${function:Log}
+    if ($Redock -and $e.redock -eq 'send' -and $p.Count -gt 0) {
+        Start-Sleep -Seconds 3
+        $kb = Get-BotKeyboard $m $e ${function:Log}
+        foreach ($cid in Get-OwnerChatIds $e) { Send-BotMessage $e $cid $e.notify.back_online $kb ${function:Log} }
+    }
+}
+Log '=== done ==='

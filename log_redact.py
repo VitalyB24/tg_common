@@ -56,18 +56,20 @@ def _mask_any_token(text: str) -> str:
 
 
 def make_redactor(token: str | None = None,
-                  extra: Callable[[str], str] | None = None) -> Redactor:
+                  extra: Callable[[str], str] | None = None,
+                  *, mask: str = "<redacted>") -> Redactor:
     """Return ``redact(s) -> str``: masks the TG token URL form, the bare own
     token (if given) AND any foreign bot-token-shaped string, then applies
     ``extra`` (a bot-specific secret scrubber). A raising ``extra`` degrades to
     the base-masked text (warned once per redactor) — it must never take the
-    whole log line down with it."""
+    whole log line down with it. ``mask`` is the placeholder written in place
+    of the URL token and the own token (a consumer may pin its own)."""
     warned = [False]
 
     def redact(s: object) -> str:
-        text = _BOT_URL_RE.sub("/bot<redacted>", str(s))
+        text = _BOT_URL_RE.sub(f"/bot{mask}", str(s))
         if token:
-            text = text.replace(token, "<redacted>")
+            text = text.replace(token, mask)
         text = _mask_any_token(text)
         if extra is not None:
             try:

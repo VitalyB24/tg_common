@@ -117,3 +117,102 @@ def test_consume_bom_marker_tolerated(tmp_path):
     p.write_bytes(b'\xef\xbb\xbf{"notify_chat_id": 42}')
     assert consume_restart_marker(p) == 42
     assert not p.exists()
+
+
+# ---- extra switches, the shared trigger and deploy_script -------------------
+
+def test_extra_args_appended_as_switches():
+    cmd = build_self_restart_ps_cmd(r"C:\x\r.ps1", 5, extra_args={"Bot": "demo-bot", "Delay": 8})
+    assert '-NotifyChatId 5 -Bot demo-bot -Delay 8\'' in cmd
+
+
+@pytest.mark.parametrize("bad", [{"Bot": "a b"}, {"Bot": "x;calc"}, {"Bad Name": "x"}, {"": "x"}])
+def test_extra_args_refuse_unsafe_tokens(bad):
+    with pytest.raises(ValueError):
+        build_self_restart_ps_cmd(r"C:\x\r.ps1", 0, extra_args=bad)
+
+
+class _Log:
+    def __init__(self):
+        self.records = []
+
+    def _add(self, level, msg, a):
+        self.records.append((level, msg % a if a else msg))
+
+    def info(self, msg, *a, **k):
+        self._add("info", msg, a)
+
+    def warning(self, msg, *a, **k):
+        self._add("warning", msg, a)
+
+    def error(self, msg, *a, **k):
+        self._add("error", msg, a)
+
+
+def test_trigger_self_restart_spawn_ok_returns_process(monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+    from tg_common.self_restart import trigger_self_restart
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = " ".join(cmd)
+        seen.update(kw)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    log = _Log()
+    res = trigger_self_restart(r"C:\x\r.ps1", "555", log=log, extra_args={"Bot": "demo"})
+    assert res.returncode == 0
+    assert "-NotifyChatId 555 -Bot demo" in seen["cmd"]
+    assert seen["capture_output"] is True and seen["text"] is True and seen["timeout"] == 15
+    assert log.records == [("info", "self-restart spawn ok")]
+
+
+def test_trigger_self_restart_nonzero_rc_warns_with_output(monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+    from tg_common.self_restart import trigger_self_restart
+    monkeypatch.setattr(subprocess, "run",
+                        lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="boom"))
+    log = _Log()
+    res = trigger_self_restart(r"C:\x\r.ps1", 0, log=log)
+    assert res.returncode == 1
+    assert log.records == [("warning", "self-restart spawn returned 1: boom")]
+
+
+def test_trigger_self_restart_launcher_exception_returns_none(monkeypatch):
+    import subprocess
+    from tg_common.self_restart import trigger_self_restart
+
+    def boom(cmd, **kw):
+        raise OSError("no powershell")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    log = _Log()
+    assert trigger_self_restart(r"C:\x\r.ps1", 0, log=log, redact=lambda e: "<r>") is None
+    assert log.records == [("error", "self-restart spawn exception: <r>")]
+
+
+def test_trigger_self_restart_rejects_injection_before_spawn(monkeypatch):
+    import subprocess
+    from tg_common.self_restart import trigger_self_restart
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("must not spawn"))
+    with pytest.raises(ValueError):
+        trigger_self_restart(r"C:\x\r.ps1", "1; calc", log=_Log())
+
+
+def test_deploy_script_points_into_package_deploy_folder():
+    from tg_common.self_restart import deploy_script
+    p = deploy_script("self-restart.ps1")
+    assert p.endswith(os.path.join("tg_common", "deploy", "self-restart.ps1"))
+    assert os.path.isabs(p)
+
+
+def test_trigger_self_restart_tolerates_launcher_without_return_code(monkeypatch):
+    import subprocess
+    from tg_common.self_restart import trigger_self_restart
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: None)
+    log = _Log()
+    assert trigger_self_restart(r"C:\x\r.ps1", 1, log=log) is None
+    assert log.records == [("warning", "self-restart launcher gave no return code")]

@@ -29,10 +29,24 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path
+
+_ARG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+_ARG_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def deploy_script(name: str) -> str:
+    """Absolute path of a script in this package's ``deploy/`` folder (the
+    shared Windows Scheduled-Task scripts), e.g. ``self-restart.ps1``."""
+    return str(Path(__file__).resolve().parent / "deploy" / name)
 
 
 def build_self_restart_ps_cmd(ps1_path, notify_chat_id, *,
-                              emit_return_value: bool = False) -> str:
+                              emit_return_value: bool = False,
+                              extra_args: Mapping[str, object] | None = None) -> str:
     """Return the PowerShell -Command string that detached-spawns `ps1_path`.
 
     Raises ValueError if `notify_chat_id` isn't numeric or if `ps1_path`
@@ -43,6 +57,11 @@ def build_self_restart_ps_cmd(ps1_path, notify_chat_id, *,
     WMI Create ReturnValue (0 = ok) on stdout AND as the exit code, so a
     caller checking returncode catches a failed Create even though the outer
     powershell itself exits 0.
+
+    extra_args adds further ``-Name value`` switches (the shared deploy script
+    takes the bot's manifest name as ``-Bot <name>``). Names must be
+    identifiers and values a safe token (letters, digits, ``_.-``): anything
+    else is refused rather than interpolated into the command.
     """
     nid = int(notify_chat_id)
     if "'" in str(ps1_path) or '"' in str(ps1_path):
@@ -50,10 +69,17 @@ def build_self_restart_ps_cmd(ps1_path, notify_chat_id, *,
         # string around it → 3 parse errors, silent no-op restart. Refuse
         # loudly at build time (same posture as the int() coercion above).
         raise ValueError(f"ps1_path must not contain quotes: {ps1_path!r}")
+    tail = ""
+    for name, value in (extra_args or {}).items():
+        if not _ARG_NAME_RE.match(str(name)):
+            raise ValueError(f"extra_args: bad switch name {name!r}")
+        if not _ARG_VALUE_RE.match(str(value)):
+            raise ValueError(f"extra_args: bad value for {name!r}: {value!r}")
+        tail += f" -{name} {value}"
     create = (
         "([wmiclass]'Win32_Process').Create("
         "'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
-        f'-File \"{ps1_path}\" -NotifyChatId {nid}\')'
+        f'-File \"{ps1_path}\" -NotifyChatId {nid}{tail}\')'
     )
     if emit_return_value:
         return f"$r = {create}; Write-Output $r.ReturnValue; exit $r.ReturnValue"
@@ -95,3 +121,38 @@ def consume_restart_marker(marker_path):
     except OSError:
         pass
     return nid or None
+
+
+def trigger_self_restart(ps1_path, notify_chat_id, *, log, redact=str,
+                         emit_return_value: bool = False,
+                         extra_args: Mapping[str, object] | None = None,
+                         timeout: float = 15):
+    """Spawn the detached self-restart script (Windows) and log the outcome.
+
+    Returns the launcher's ``CompletedProcess`` — the restart itself is
+    detached, so a return code of 0 means "spawn accepted", not "restarted" —
+    or None when the launcher could not even be run. A non-zero return code is
+    a warning carrying the launcher's stderr/stdout (truncated); the bots'
+    wrappers turn this into their own contract (a bool, or the process).
+    ``ValueError`` from the command builder (bad chat id / path / extra args)
+    propagates: a tainted command must never be spawned."""
+    ps_cmd = build_self_restart_ps_cmd(ps1_path, notify_chat_id,
+                                       emit_return_value=emit_return_value,
+                                       extra_args=extra_args)
+    try:
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd],
+                             timeout=timeout, capture_output=True, text=True)
+    except Exception as e:
+        log.error("self-restart spawn exception: %s", redact(e), exc_info=True)
+        return None
+    rc = getattr(res, "returncode", None)
+    if rc is None:
+        # A launcher double without a return code (test seams do this): the
+        # command was issued, nothing more is known.
+        log.warning("self-restart launcher gave no return code")
+    elif rc != 0:
+        log.warning("self-restart spawn returned %s: %s",
+                    rc, (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()[:300])
+    else:
+        log.info("self-restart spawn ok")
+    return res

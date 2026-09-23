@@ -241,3 +241,13 @@ def test_redactor_masks_realistic_34char_and_11digit_token():
                             (FOREIGN_34,), None)
     out = fmt.format(rec)
     assert FOREIGN_34 not in out and "<redacted-token>" in out
+
+
+def test_make_redactor_custom_mask_for_url_and_own_token():
+    from tg_common.log_redact import make_redactor
+    token = "123456789:ZZEaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    redact = make_redactor(token, mask="<TG_TOKEN>")
+    out = redact(f"pool /bot{token}/getUpdates and bare {token}")
+    assert "ZZEaaaa" not in out
+    assert "/bot<TG_TOKEN>/getUpdates" in out
+    assert "bare <TG_TOKEN>" in out

@@ -17,6 +17,10 @@ Pure Python (3.12 or newer), stdlib-first; one hard dependency (`requests`), one
 | `tg_chart` | PNG bar charts for chat delivery (matplotlib, lazily imported) |
 | `self_restart` | Self-restart building blocks for both platforms: the Windows command builder (WMI `Win32_Process.Create`) + the POSIX restart-marker write/consume for supervised runs (systemd `Restart=always`) |
 | `tg_util` | Small shared helpers: tag-aware truncation, atomic JSON writes, token generation |
+| `bot_runtime` | What `bot.py` needs before the first update: crash logging for a console-less service, the keep-alive Bot-API session, environment loading (`<PREFIX>_TG_TOKEN` / `_CHAT_ID` / `_AUTH_CODE`), the rotating log file with the redacting formatter |
+| `polling` | The getUpdates loop: offset and backoff helpers, the startup drain, `run_long_poll` with exponential backoff, the `409` floor and per-update isolation; how a poll is fetched and dispatched is passed in |
+| `dispatch` | Per-chat serialization: a lock per chat registered only for authorized chats, and the serialized dispatch of one private-chat update |
+| `tg_files` | Multipart uploads (`sendDocument`, `sendPhoto`, …) with caption limits and transient retries, downloads via `getFile`, the `retry_after` of a 429 |
 
 ## How the bots consume it
 
@@ -43,6 +47,21 @@ no packaging, no submodules.
   sibling clone on the target machine and restart whatever uses it.
 - CI on the consumer side should check this repository out into its workspace,
   so its checks always run against the package's own repository rather than a copy.
+
+## Deploy scripts (Windows)
+
+`deploy/` holds the Scheduled-Task scripts the bots used to carry one copy each:
+`install-task.ps1`, `uninstall-task.ps1`, `restart-task.ps1` (elevates itself,
+one UAC prompt, restarts several bots in one go, `-Redock` re-attaches the
+owners' bottom keyboard), `self-restart.ps1` (the detached restart a bot
+triggers from its admin menu, with an idle wait on the bot's busy flag),
+`run-foreground.ps1` and `list-users.ps1`. Every script takes `-Bot <name>`
+and reads the bot's task name, folder, environment variable names and notice
+texts from a manifest: `bots.json` in the folder above `tg_common` (or the
+path in `TG_BOTS_MANIFEST`). `deploy/bots.example.json` shows the shape; the
+real manifest is machine-specific and lives outside the repository. Scripts
+are ASCII-only, Windows PowerShell 5.1 compatible; anything shown to a user
+comes from the manifest.
 
 ## Development
 

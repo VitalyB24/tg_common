@@ -1,0 +1,54 @@
+# self-restart.ps1 -Bot <name> - detached delayed restart of a bot's Scheduled Task.
+#
+# A bot cannot restart itself directly: killing its own process aborts the
+# reply it is sending. So the bot spawns this script DETACHED (WMI
+# Win32_Process.Create -> the parent is WmiPrvSE, the spawn survives the death
+# of the bot's process tree; tg_common.self_restart builds the command line),
+# and the script: sleeps so the in-flight reply flushes; waits for the bot's
+# busy flag to clear (if the manifest names one); stops the task; kills the
+# leftover python and the bot's own child processes; starts the task; waits
+# for the new process; sends the "back online" notice (text and optional
+# reply keyboard from the manifest) to -NotifyChatId.
+#
+# Runs under the task's account (SYSTEM), so no elevation is needed. ASCII only.
+
+param(
+    [Parameter(Mandatory = $true)][string]$Bot,
+    [int]$DelaySeconds = 8,
+    [long]$NotifyChatId = 0,
+    [int]$MaxWaitSeconds = 600,
+    [string]$Manifest
+)
+
+$ErrorActionPreference = 'Continue'
+. "$PSScriptRoot\_common.ps1"
+
+$m = Read-Manifest (Get-ManifestPath $Manifest)
+$e = Get-BotEntry $m $Bot
+$logFile = Join-Path $e.dir 'self-restart.log'
+function Log($msg) { Add-Content -Path $logFile -Value ("{0} {1}" -f (Get-Date -Format s), $msg) -Encoding utf8 }
+
+Log "=== self-restart requested; sleeping ${DelaySeconds}s to flush reply ==="
+Start-Sleep -Seconds $DelaySeconds
+Wait-BotIdle $e $MaxWaitSeconds ${function:Log}
+Start-Sleep -Seconds 2
+
+Log ("stopping " + $e.task)
+try { Stop-ScheduledTask -TaskName $e.task -ErrorAction Stop } catch { Log "stop failed: $_" }
+Start-Sleep -Seconds 2
+Stop-BotProcs $e ${function:Log}
+Start-Sleep -Seconds 1
+
+Log ("starting " + $e.task)
+try { Start-ScheduledTask -TaskName $e.task -ErrorAction Stop } catch { Log "start failed: $_" }
+
+$proc = @(Wait-BotProc $e)
+if ($proc.Count -gt 0) {
+    Log ("restarted OK, new PID(s): " + (($proc | ForEach-Object { $_.ProcessId }) -join ','))
+    $kb = Get-BotKeyboard $m $e ${function:Log}
+    Send-BotMessage $e $NotifyChatId $e.notify.back_online $kb ${function:Log}
+} else {
+    Log "WARN: no bot process after ~60s"
+    Send-BotMessage $e $NotifyChatId $e.notify.waiting $null ${function:Log}
+}
+Log "=== self-restart done ==="

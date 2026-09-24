@@ -66,7 +66,8 @@ class JsonStore:
     def __init__(self, path, default_factory: Callable[[], object] = dict, *,
                  expect: type | tuple[type, ...] | None = None, log=None,
                  load_level: str | None = "warning", save_level: str | None = "exception",
-                 raise_on_save_error: bool = False):
+                 raise_on_save_error: bool = False, indent: int | None = 2,
+                 ensure_ascii: bool = False):
         self.path = Path(path)
         self._default_factory = default_factory
         self._expect = expect
@@ -74,6 +75,8 @@ class JsonStore:
         self._load_level = load_level
         self._save_level = save_level
         self._raise = raise_on_save_error
+        self._indent = indent
+        self._ensure_ascii = ensure_ascii
         self._lock = threading.RLock()
         self._cache = None
         self._loaded = False
@@ -89,7 +92,8 @@ class JsonStore:
     def save(self, obj) -> bool:
         with self._lock:
             try:
-                atomic_write_json(str(self.path), obj)
+                atomic_write_json(str(self.path), obj, indent=self._indent,
+                                  ensure_ascii=self._ensure_ascii)
             except Exception:
                 _say(self._log, self._save_level, "%s save failed", self.path)
                 if self._raise:

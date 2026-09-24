@@ -9,8 +9,11 @@
 # Per bot: a syntax check of bot.py (a broken file must not take a working bot
 # down); the task is looked up first and the bot is left alone when it is
 # missing (never leave a bot dead with no way to relaunch it); the busy flag,
-# if the manifest names one, is honoured up to -BusyWaitSeconds; stop, kill
-# leftovers, start, wait for the new process, task state and log tail.
+# if the manifest names one, is honoured up to -BusyWaitSeconds (600 s; a flag
+# without a live child process from child_processes counts as stale); stop,
+# kill leftovers, start, wait for the new process, task state and log tail.
+# While the elevated run works, its report is echoed line by line, so a long
+# wait for a busy bot is visible rather than a hang.
 # -Redock re-attaches the owners' bottom reply keyboard after the start: a bot
 # with "redock": "send" gets a notice with its keyboard, one with
 # "redock": "fingerprint" gets its fingerprint file reset while stopped (the
@@ -21,7 +24,7 @@ param(
     [switch]$All,
     [switch]$Redock,
     [switch]$NoCompile,
-    [int]$BusyWaitSeconds = 120,
+    [int]$BusyWaitSeconds = 600,
     [string]$Manifest,
     [string]$ReportFile,
     [switch]$NoElevate
@@ -29,6 +32,17 @@ param(
 
 $ErrorActionPreference = 'Continue'
 . "$PSScriptRoot\_common.ps1"
+
+function Write-ReportTail([string]$Path, [int]$Shown) {
+    # Print the report lines not shown yet; returns the new count.
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $Shown }
+    $lines = @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)
+    if ($lines.Count -gt $Shown) {
+        $lines[$Shown..($lines.Count - 1)] | ForEach-Object { Write-Host $_ }
+        return $lines.Count
+    }
+    return $Shown
+}
 
 $m = Read-Manifest (Get-ManifestPath $Manifest)
 # Invoked with -File, "-Bot a,b" arrives as one string: split it here.
@@ -51,9 +65,22 @@ if (-not (Test-Admin)) {
     # Hidden: a visible console invites a click, and a console in QuickEdit
     # selection mode blocks every write of the script until Esc is pressed.
     # The report file carries the output anyway.
-    Start-Process -FilePath powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList $argList
-    if (Test-Path -LiteralPath $ReportFile) { Get-Content -LiteralPath $ReportFile }
-    else { Write-Host 'no report written (UAC declined or the elevated run failed early)' }
+    try {
+        $proc = Start-Process -FilePath powershell -Verb RunAs -PassThru -WindowStyle Hidden -ArgumentList $argList
+    } catch {
+        Write-Host ('elevation declined or failed: ' + $_)
+        exit 1
+    }
+    # Echo the report as it grows: the elevated window is hidden, and a bot
+    # finishing its turn can keep the run waiting for minutes.
+    $shown = 0
+    while (-not $proc.HasExited) {
+        Start-Sleep -Seconds 1
+        $shown = Write-ReportTail $ReportFile $shown
+    }
+    Start-Sleep -Milliseconds 500
+    $shown = Write-ReportTail $ReportFile $shown
+    if ($shown -eq 0) { Write-Host 'no report written (UAC declined or the elevated run failed early)' }
     exit
 }
 

@@ -106,6 +106,14 @@ def test_store_failed_save_keeps_cache_logs_or_raises(tmp_path, monkeypatch):
     assert log.calls[-1][0] == "warning"
 
 
+def test_store_keeps_a_compact_ascii_format_when_asked(tmp_path):
+    p = tmp_path / "s.json"
+    JsonStore(p, dict, indent=None, ensure_ascii=True).save({"k": "ж", "n": [1, 2]})
+    assert p.read_text(encoding="utf-8") == '{"k": "\\u0436", "n": [1, 2]}'
+    JsonStore(p, dict).save({"k": "ж"})
+    assert p.read_text(encoding="utf-8") == '{\n  "k": "ж"\n}'
+
+
 def test_store_update_is_read_modify_write(tmp_path):
     p = tmp_path / "s.json"
     p.write_text(json.dumps({"n": 1}), encoding="utf-8")

@@ -6,9 +6,11 @@
 # of the bot's process tree; tg_common.self_restart builds the command line),
 # and the script: sleeps so the in-flight reply flushes; waits for the bot's
 # busy flag to clear (if the manifest names one); stops the task; kills the
-# leftover python and the bot's own child processes; starts the task; waits
-# for the new process; sends the "back online" notice (text and optional
-# reply keyboard from the manifest) to -NotifyChatId.
+# leftover python and the bot's own child processes; resets the keyboard
+# fingerprints of a "redock": "fingerprint" bot while it is stopped, so its
+# owners get the bottom menu re-docked on start; starts the task; waits for
+# the new process; sends the "back online" notice (text and optional reply
+# keyboard from the manifest) to -NotifyChatId.
 #
 # Runs under the task's account (SYSTEM), so no elevation is needed. ASCII only.
 
@@ -37,6 +39,7 @@ Log ("stopping " + $e.task)
 try { Stop-ScheduledTask -TaskName $e.task -ErrorAction Stop } catch { Log "stop failed: $_" }
 Start-Sleep -Seconds 2
 Stop-BotProcs $e ${function:Log}
+if ($e.redock -eq 'fingerprint') { Reset-KeyboardFingerprints $e ${function:Log} }
 Start-Sleep -Seconds 1
 
 Log ("starting " + $e.task)
@@ -51,4 +54,5 @@ if ($proc.Count -gt 0) {
     Log "WARN: no bot process after ~60s"
     Send-BotMessage $e $NotifyChatId $e.notify.waiting $null ${function:Log}
 }
+if ($e.redock -eq 'fingerprint') { Remove-FingerprintCopy $e ($proc.Count -gt 0) ${function:Log} }
 Log "=== self-restart done ==="

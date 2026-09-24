@@ -102,15 +102,16 @@ def fmt_date_ru(iso, *, empty: str = "—") -> str:
         return iso
 
 
-def atomic_write_json(path: str, obj) -> None:
+def atomic_write_json(path: str, obj, *, indent: int | None = 2, ensure_ascii: bool = False) -> None:
     """Write JSON to `path` atomically: serialise to a temp file in the same
     directory, then os.replace() it over the target. Prevents a truncated/corrupt
-    file if the process dies mid-write."""
+    file if the process dies mid-write. `indent` / `ensure_ascii` go to json.dump,
+    so a store that keeps a compact or ASCII-only file stays byte-identical."""
     d = os.path.dirname(os.path.abspath(path)) or "."
     tmp = os.path.join(d, f".{os.path.basename(path)}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
+            json.dump(obj, f, ensure_ascii=ensure_ascii, indent=indent)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)

@@ -95,15 +95,27 @@ function Wait-BotProc($Entry, [int]$Tries = 20, [int]$StepSeconds = 3) {
 }
 
 function Wait-BotIdle($Entry, [int]$MaxSeconds, $Log) {
-    # Honour the bot's busy flag (a turn in flight): proceed once the flag is gone
-    # or the process has died, capped so a wedged flag cannot block a restart forever.
+    # Honour the bot's busy flag (a turn in flight). The flag alone can be stale
+    # (a crash leaves it behind), so for a bot that names child_processes "busy"
+    # means: the flag is there AND the bot still has a live child of that name
+    # (the CLI running the turn); a flag without such a child for a few seconds
+    # in a row is stale and does not delay the restart. Capped so a wedged turn
+    # cannot block a restart forever; a line every 30 s shows it is waiting.
     if (-not $Entry.busy_flag) { return }
     $flag = Join-Path $Entry.dir $Entry.busy_flag
     $waited = 0
+    $noChild = 0
     while ($waited -lt $MaxSeconds) {
         if (-not (Test-Path -LiteralPath $flag)) { & $Log 'bot idle - proceeding'; return }
         $alive = @(Get-BotProcs $Entry | Where-Object { $_.Name -ne 'cmd.exe' })
         if ($alive.Count -eq 0) { & $Log 'bot process gone - proceeding'; return }
+        if ($Entry.child_processes) {
+            if (@(Get-ChildKills $Entry $alive).Count -eq 0) { $noChild++ } else { $noChild = 0 }
+            if ($noChild -ge 5) { & $Log 'busy flag without a live child process - stale, proceeding'; return }
+        }
+        if ($waited -gt 0 -and ($waited % 30) -eq 0) {
+            & $Log ("waiting for the bot to finish its turn (" + $waited + "s)")
+        }
         Start-Sleep -Seconds 1
         $waited++
     }

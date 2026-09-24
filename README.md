@@ -16,11 +16,17 @@ Pure Python (3.12 or newer), stdlib-first; one hard dependency (`requests`), one
 | `log_redact` | Logging formatter that scrubs bot tokens and secrets out of log lines |
 | `tg_chart` | PNG bar charts for chat delivery (matplotlib, lazily imported) |
 | `self_restart` | Self-restart building blocks for both platforms: the Windows command builder (WMI `Win32_Process.Create`) + the POSIX restart-marker write/consume for supervised runs (systemd `Restart=always`) |
-| `tg_util` | Small shared helpers: tag-aware truncation, atomic JSON writes, token generation |
+| `tg_util` | Small shared helpers: tag-aware truncation, atomic JSON writes, HTML escaping with a `None` policy, the ▰▱ fill bar, the ━ separator, the emoji-prefix strip for reply-keyboard labels, Russian plurals, `DD.MM.YYYY` dates and the Russian weekday / month tables |
 | `bot_runtime` | What `bot.py` needs before the first update: crash logging for a console-less service, the keep-alive Bot-API session, environment loading (`<PREFIX>_TG_TOKEN` / `_CHAT_ID` / `_AUTH_CODE`), the rotating log file with the redacting formatter |
 | `polling` | The getUpdates loop: offset and backoff helpers, the startup drain, `run_long_poll` with exponential backoff, the `409` floor and per-update isolation; how a poll is fetched and dispatched is passed in |
 | `dispatch` | Per-chat serialization: a lock per chat registered only for authorized chats, and the serialized dispatch of one private-chat update |
 | `tg_files` | Multipart uploads (`sendDocument`, `sendPhoto`, …) with caption limits and transient retries, downloads via `getFile`, the `retry_after` of a 429 |
+| `token_registry` | Short opaque tokens for callback payloads over the 64-byte limit: collision-retry minting, peek / pop / discard, an optional oldest-first cap, a pluggable token factory |
+| `tg_paging` | Page math for inline lists (plain and favourites-first) and the navigation row in the shapes the bots draw (wrap-around, edge buttons, arrows, chevrons, custom labels); the callback format stays the caller's |
+| `kb_refresh` | Re-docking the bottom reply keyboard on start: a fingerprint per chat in a JSON file, a push only to the chats whose keyboard changed; the deploy scripts reset the owners' entries |
+| `db` | SQLite for the bots that keep a database: `connect` with explicit PRAGMA knobs, a transaction-plus-close context, "add the column if it is missing", a key-value settings table with the bot's own policy for missing keys |
+| `jsonstore` | JSON state files next to a bot: a loader that treats a missing file as the first start and a broken one as "start from the default", and a locked store with a lazy cache and atomic saves |
+| `testing` | What the bots' test suites share: the fake transport that records outgoing calls, the auth store pointed at a temp file, thread-pool doubles, accessors over the recorded calls |
 
 ## How the bots consume it
 
@@ -37,7 +43,10 @@ bots/                   ← any parent folder: ~/bots, /srv/bots, C:\bots, …
 ```
 
 Clone this repo as a **sibling of the bot folders** and every bot picks it up —
-no packaging, no submodules.
+no packaging, no submodules. A bot module that `bot.py` imports before its own
+shim line (a render or views module) reaches the package the same way: it
+imports any shim first (`import tg_auth  # noqa: F401`), which puts the folder
+on `sys.path` before the first `from tg_common... import`.
 
 ## Rules for consumers
 

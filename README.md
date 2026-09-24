@@ -8,24 +8,51 @@ Pure Python (3.12 or newer), stdlib-first; one hard dependency (`requests`), one
 
 ## Modules
 
+Grouped by what a bot reaches for. Every module is importable on its own
+(`from tg_common.<module> import ...`); nothing loads the rest. The deploy
+scripts for Windows Scheduled Tasks are described in
+[Deploy scripts (Windows)](#deploy-scripts-windows) below.
+
+### Runtime and the poll loop
+
 | Module | Purpose |
 |---|---|
-| `tg_auth` | 3-way authorization: ENV whitelist + one-time `/auth <code>` with persisted grants; `/whoami`, `/revoke`; anti-brute-force backoff |
-| `tg_admin` | The owner's inline `adm:*` menu: who's connected, revoke a guest, restart, optional update hooks |
-| `tg_client` | HTTP transport for the Bot API: pooled `requests.Session`, retries, message truncation |
-| `log_redact` | Logging formatter that scrubs bot tokens and secrets out of log lines |
-| `tg_chart` | PNG bar charts for chat delivery (matplotlib, lazily imported) |
-| `self_restart` | Self-restart building blocks for both platforms: the Windows command builder (WMI `Win32_Process.Create`) + the POSIX restart-marker write/consume for supervised runs (systemd `Restart=always`) |
-| `tg_util` | Small shared helpers: tag-aware truncation, atomic JSON writes, HTML escaping with a `None` policy, the ▰▱ fill bar, the ━ separator, the emoji-prefix strip for reply-keyboard labels, Russian plurals, `DD.MM.YYYY` dates and the Russian weekday / month tables |
 | `bot_runtime` | What `bot.py` needs before the first update: crash logging for a console-less service, the keep-alive Bot-API session, environment loading (`<PREFIX>_TG_TOKEN` / `_CHAT_ID` / `_AUTH_CODE`), the rotating log file with the redacting formatter |
 | `polling` | The getUpdates loop: offset and backoff helpers, the startup drain, `run_long_poll` with exponential backoff, the `409` floor and per-update isolation; how a poll is fetched and dispatched is passed in |
 | `dispatch` | Per-chat serialization: a lock per chat registered only for authorized chats, and the serialized dispatch of one private-chat update |
+| `self_restart` | Self-restart building blocks for both platforms: the Windows command builder (WMI `Win32_Process.Create`) + the POSIX restart-marker write/consume for supervised runs (systemd `Restart=always`) |
+| `log_redact` | Logging formatter that scrubs bot tokens and secrets out of log lines |
+
+### Telegram
+
+| Module | Purpose |
+|---|---|
+| `tg_client` | HTTP transport for the Bot API: pooled `requests.Session`, retries, message truncation |
 | `tg_files` | Multipart uploads (`sendDocument`, `sendPhoto`, …) with caption limits and transient retries, downloads via `getFile`, the `retry_after` of a 429 |
+| `tg_auth` | 3-way authorization: ENV whitelist + one-time `/auth <code>` with persisted grants; `/whoami`, `/revoke`; anti-brute-force backoff |
+| `tg_admin` | The owner's inline `adm:*` menu: who's connected, revoke a guest, restart, optional update hooks |
 | `token_registry` | Short opaque tokens for callback payloads over the 64-byte limit: collision-retry minting, peek / pop / discard, an optional oldest-first cap, a pluggable token factory |
+
+### Interface
+
+| Module | Purpose |
+|---|---|
 | `tg_paging` | Page math for inline lists (plain and favourites-first) and the navigation row in the shapes the bots draw (wrap-around, edge buttons, arrows, chevrons, custom labels); the callback format stays the caller's |
 | `kb_refresh` | Re-docking the bottom reply keyboard on start: a fingerprint per chat in a JSON file, a push only to the chats whose keyboard changed; the deploy scripts reset the owners' entries |
+| `tg_util` | Small shared helpers: tag-aware truncation, atomic JSON writes, HTML escaping with a `None` policy, the ▰▱ fill bar, the ━ separator, the emoji-prefix strip for reply-keyboard labels, Russian plurals, `DD.MM.YYYY` dates and the Russian weekday / month tables |
+| `tg_chart` | PNG bar charts for chat delivery (matplotlib, lazily imported) |
+
+### Persistence
+
+| Module | Purpose |
+|---|---|
 | `db` | SQLite for the bots that keep a database: `connect` with explicit PRAGMA knobs, a transaction-plus-close context, "add the column if it is missing", a key-value settings table with the bot's own policy for missing keys |
 | `jsonstore` | JSON state files next to a bot: a loader that treats a missing file as the first start and a broken one as "start from the default", and a locked store with a lazy cache and atomic saves |
+
+### Test scaffolding
+
+| Module | Purpose |
+|---|---|
 | `testing` | What the bots' test suites share: the fake transport that records outgoing calls, the auth store pointed at a temp file, thread-pool doubles, accessors over the recorded calls |
 
 ## How the bots consume it

@@ -7,7 +7,8 @@ atomic JSON write), log_redact (token/secret scrubbing for bot.log), tg_chart
 (lazy matplotlib PNG bar charts), self_restart (the detached restart trigger
 and the POSIX restart marker), bot_runtime (crash logging, HTTP session,
 environment, rotating log), polling (startup drain + the long-poll loop),
-dispatch (per-chat serialized dispatch), tg_files (multipart uploads,
+dispatch (per-chat serialized dispatch), scheduler (the background tick loop
+and the throttle stamp), tg_files (multipart uploads,
 getFile downloads, 429 retry_after), token_registry (short tokens for long
 callback payloads), tg_paging (page math and the navigation row of inline
 lists), kb_refresh (re-docking the bottom reply keyboard on start by

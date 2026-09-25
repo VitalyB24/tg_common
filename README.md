@@ -20,6 +20,7 @@ scripts for Windows Scheduled Tasks are described in
 | `bot_runtime` | What `bot.py` needs before the first update: crash logging for a console-less service, the keep-alive Bot-API session, environment loading (`<PREFIX>_TG_TOKEN` / `_CHAT_ID` / `_AUTH_CODE`), the rotating log file with the redacting formatter |
 | `polling` | The getUpdates loop: offset and backoff helpers, the startup drain, `run_long_poll` with exponential backoff, the `409` floor and per-update isolation; how a poll is fetched and dispatched is passed in |
 | `dispatch` | Per-chat serialization: a lock per chat registered only for authorized chats, and the serialized dispatch of one private-chat update |
+| `scheduler` | The two idioms around periodic work: `run_ticker`, a named daemon thread that calls, logs a failure and pauses on a stop event; `Throttle`, "at most once per interval" as a stamp under a lock. What a tick does stays with the bot |
 | `self_restart` | Self-restart building blocks for both platforms: the Windows command builder (WMI `Win32_Process.Create`) + the POSIX restart-marker write/consume for supervised runs (systemd `Restart=always`) |
 | `log_redact` | Logging formatter that scrubs bot tokens and secrets out of log lines |
 

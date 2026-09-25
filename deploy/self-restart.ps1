@@ -8,7 +8,8 @@
 # busy flag to clear (if the manifest names one); stops the task; kills the
 # leftover python and the bot's own child processes; resets the keyboard
 # fingerprints of a "redock": "fingerprint" bot while it is stopped, so its
-# owners get the bottom menu re-docked on start; starts the task; waits for
+# owners get the bottom menu re-docked on start; logs the code the bot is
+# started on (checkout ids, see Get-CodeStamp); starts the task; waits for
 # the new process; sends the "back online" notice (text and optional reply
 # keyboard from the manifest) to -NotifyChatId.
 #
@@ -42,6 +43,7 @@ Stop-BotProcs $e ${function:Log}
 if ($e.redock -eq 'fingerprint') { Reset-KeyboardFingerprints $e ${function:Log} }
 Start-Sleep -Seconds 1
 
+Log ('code: ' + (Get-CodeStamp $e))
 Log ("starting " + $e.task)
 try { Start-ScheduledTask -TaskName $e.task -ErrorAction Stop } catch { Log "start failed: $_" }
 

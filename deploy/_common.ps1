@@ -45,6 +45,55 @@ function Get-BotEntry($Manifest, [string]$Name) {
 
 function Get-BotLeaf($Entry) { return (Split-Path $Entry.dir -Leaf) }
 
+function Get-RepoRevision([string]$Dir) {
+    # Short id of the commit checked out at $Dir, read from .git without git.exe:
+    # under SYSTEM git refuses a folder owned by another account. '' when the
+    # folder is not a checkout or the id cannot be read.
+    $git = Join-Path $Dir '.git'
+    $headFile = Join-Path $git 'HEAD'
+    if (-not (Test-Path -LiteralPath $headFile)) { return '' }
+    try {
+        $head = ([IO.File]::ReadAllText($headFile)).Trim()
+        if ($head -match '^[0-9a-f]{40}$') { return $head.Substring(0, 7) }   # detached HEAD
+        if ($head -notmatch '^ref: (\S+)$') { return '' }
+        $ref = $Matches[1]
+        $loose = Join-Path $git $ref
+        if (Test-Path -LiteralPath $loose) {
+            $id = ([IO.File]::ReadAllText($loose)).Trim()
+            if ($id -match '^[0-9a-f]{40}$') { return $id.Substring(0, 7) }
+        }
+        $packed = Join-Path $git 'packed-refs'
+        if (Test-Path -LiteralPath $packed) {
+            foreach ($line in [IO.File]::ReadAllLines($packed)) {
+                if ($line -match ('^([0-9a-f]{40}) ' + [regex]::Escape($ref) + '$')) { return $Matches[1].Substring(0, 7) }
+            }
+        }
+    } catch { }
+    return ''
+}
+
+function Get-CodeStamp($Entry) {
+    # The code a bot is (re)started on, for the report: the checkout id of the bot
+    # folder, or the newest .py file in it when the folder is not a checkout, plus
+    # the ids of the shared checkouts the bots import from (tg_common, whose deploy
+    # folder this is, and tg-calendar next to it).
+    $parts = @()
+    $rev = Get-RepoRevision $Entry.dir
+    if ($rev) { $parts += ('bot ' + $rev) }
+    else {
+        $newest = Get-ChildItem -LiteralPath $Entry.dir -Filter *.py -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($newest) { $parts += ('bot files as of ' + $newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm') + ' (' + $newest.Name + ')') }
+        else { $parts += 'bot ?' }
+    }
+    $common = Split-Path $script:DeployDir -Parent
+    foreach ($dir in @($common, (Join-Path (Split-Path $common -Parent) 'tg-calendar'))) {
+        $r = Get-RepoRevision $dir
+        if ($r) { $parts += ((Split-Path $dir -Leaf) + ' ' + $r) }
+    }
+    return ($parts -join ', ')
+}
+
 function Get-BotProcs($Entry) {
     # python/pythonw running anything from the bot folder, plus a cmd.exe launcher wrapper of it
     $leaf = Get-BotLeaf $Entry
@@ -158,13 +207,22 @@ function Get-OwnerChatIds($Entry) {
 function Get-BotKeyboard($Manifest, $Entry, $Log) {
     # Optional: a python expression (run from the bot folder) that prints the
     # reply keyboard as JSON, so a notice can re-dock the bot's bottom menu.
+    # The interpreter's stderr is kept: a build that fails (an import error in
+    # the bot's keyboard module, say) is reported with its exit code and the
+    # last lines of the error, not just as "no output".
     if (-not $Entry.keyboard_python) { return $null }
+    $ErrorActionPreference = 'Continue'   # a stderr line must not abort the build under -EA Stop
     try {
         $py = Get-PythonExe $Manifest 'python.exe'
         Push-Location -LiteralPath $Entry.dir
-        try { $out = (& $py -c $Entry.keyboard_python 2>$null) -join '' } finally { Pop-Location }
-        if ($LASTEXITCODE -eq 0 -and $out) { return ($out | ConvertFrom-Json) }
-        & $Log 'keyboard build gave no output'
+        try { $raw = @(& $py -c $Entry.keyboard_python 2>&1) } finally { Pop-Location }
+        $code = $LASTEXITCODE
+        # 2>&1 delivers the stderr lines as error records among the stdout strings.
+        $out = @($raw | Where-Object { $_ -is [string] }) -join ''
+        $err = @($raw | Where-Object { $_ -isnot [string] } | ForEach-Object { ([string]$_).TrimEnd() } | Where-Object { $_ })
+        if ($code -eq 0 -and $out) { return ($out | ConvertFrom-Json) }
+        & $Log ('keyboard build gave no output (exit code ' + $code + ')')
+        foreach ($line in @($err | Select-Object -Last 3)) { & $Log ('  ' + $line) }
     } catch { & $Log ("keyboard build failed: " + $_) }
     return $null
 }
@@ -244,6 +302,7 @@ function Write-TaskState($Entry, $Log) {
     $logf = Join-Path $Entry.dir 'bot.log'
     if (Test-Path -LiteralPath $logf) {
         & $Log '--- bot.log (last 8 lines) ---'
-        Get-Content -LiteralPath $logf -Tail 8 -ErrorAction SilentlyContinue | ForEach-Object { & $Log ('  ' + $_) }
+        # The bots write UTF-8; read it as such, or any non-ASCII line comes out garbled.
+        Get-Content -LiteralPath $logf -Tail 8 -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { & $Log ('  ' + $_) }
     }
 }

@@ -12,6 +12,9 @@
 # if the manifest names one, is honoured up to -BusyWaitSeconds (600 s; a flag
 # without a live child process from child_processes counts as stale); stop,
 # kill leftovers, start, wait for the new process, task state and log tail.
+# The bot's block opens with the code it is restarted on: the checkout id of
+# the bot folder (or its newest .py file when it is not a checkout) and the
+# ids of the shared tg_common and tg-calendar checkouts.
 # While the elevated run works, its report is echoed line by line, so a long
 # wait for a busy bot is visible rather than a hang.
 # -Redock re-attaches the owners' bottom reply keyboard after the start: a bot
@@ -94,6 +97,7 @@ Log ("elevated as " + (whoami))
 foreach ($n in $names) {
     $e = Get-BotEntry $m $n
     Log ("=== " + $n + " (" + $e.task + ") ===")
+    Log ('code: ' + (Get-CodeStamp $e))
     if (-not $NoCompile) {
         $py = Get-PythonExe $m 'python.exe'
         & $py -m py_compile (Join-Path $e.dir 'bot.py') 2>&1 | ForEach-Object { Log ('  ' + $_) }

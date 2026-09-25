@@ -89,8 +89,10 @@ on `sys.path` before the first `from tg_common... import`.
 
 `deploy/` holds the Scheduled-Task scripts the bots used to carry one copy each:
 `install-task.ps1`, `uninstall-task.ps1`, `restart-task.ps1` (elevates itself,
-one UAC prompt, restarts several bots in one go, `-Redock` re-attaches the
-owners' bottom keyboard), `self-restart.ps1` (the detached restart a bot
+one UAC prompt, restarts several bots in one go, reports the code each bot is
+restarted on: the checkout ids of the bot folder and of the shared packages, or
+the newest source file for a folder that is not a checkout; `-Redock`
+re-attaches the owners' bottom keyboard), `self-restart.ps1` (the detached restart a bot
 triggers from its admin menu, with an idle wait on the bot's busy flag),
 `run-foreground.ps1` and `list-users.ps1`. Every script takes `-Bot <name>`
 and reads the bot's task name, folder, environment variable names and notice

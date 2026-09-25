@@ -28,7 +28,7 @@ scripts for Windows Scheduled Tasks are described in
 
 | Module | Purpose |
 |---|---|
-| `tg_client` | HTTP transport for the Bot API: pooled `requests.Session`, retries, message truncation |
+| `tg_client` | HTTP transport for the Bot API: the `tg()` POST with transient retries (fixed or exponential backoff), an optional wait-and-retry on a 429, a per-call timeout and attempt budget, a non-raising mode for callers that judge replies by `ok`; send / edit with a send fallback / answer-callback / getChat on top |
 | `tg_files` | Multipart uploads (`sendDocument`, `sendPhoto`, …) with caption limits and transient retries, downloads via `getFile`, the `retry_after` of a 429 |
 | `tg_auth` | 3-way authorization: ENV whitelist + one-time `/auth <code>` with persisted grants; `/whoami`, `/revoke`; anti-brute-force backoff |
 | `tg_admin` | The owner's inline `adm:*` menu: who's connected, revoke a guest, restart, optional update hooks |

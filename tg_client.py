@@ -5,22 +5,31 @@ a 2-attempt transient-retry policy, a thin ``send_message``, an ``edit_message``
 with a not-modified→None / not-found→send fallback, ``answer_callback`` and
 ``resolve_chat_name``. ``TgClient`` is that layer, extracted once.
 
-USED BY the consumers whose transport is GENUINELY identical; a consumer may
-also adopt it partially — tg/send/answer from here, its own edit/resolve where
-MESSAGE_ID_INVALID or group-title handling needs custom logic. A consumer with
-*load-bearing* divergence deliberately keeps its own transport rather than be
-forced through a flag for every difference (that would be parameter-sprawl,
-not simplification). Divergences seen so far:
-  * a live-stream sender — message splitting, media groups, exponential/429
-    retry, and NO edit→send fallback (it edits a live bubble).
-  * a high-volume broadcaster — send_message does 429 flood-control plus a
-    parse_mode-strip retry and returns None on failure (its resilience lives in
-    send, not tg).
-  * an unattended runner — tg() never raises: a 429 flood-retry ladder, and
-    non-JSON (a proxy 502 HTML page) degraded to {ok:False} so callers judge by
-    r.get("ok").
-  * a long-job driver — threads a per-call HTTP timeout into send/edit so a
-    Telegram outage cannot stall the thread draining a subprocess's stdout.
+What is shared is the MECHANISM — the POST, the HTTP timeout, the transient
+retries, the wait on a 429, the non-JSON body — and every consumer sets it
+through the constructor and per-call knobs, whose defaults are the 2-attempt
+policy above:
+  * ``call(..., http_timeout=, retries=)`` — a per-call timeout and attempt
+    budget, threaded through send/edit and the edit→send fallback. A long-job
+    driver passes a short heartbeat timeout from the thread draining a
+    subprocess's stdout, so a Telegram outage cannot stall it.
+  * ``on_429=Retry429(...)`` — sleep the reply's ``retry_after`` (clamped) and
+    retry a 429 on a budget of its own, before any status handling.
+  * ``backoff="exponential"`` with ``backoff_cap`` — ``retry_backoff × 2**i``
+    between transient attempts; a live-stream sender waits 1, 2, 4 s.
+  * ``raise_on_status=False`` — no ``raise_for_status``: every status returns
+    the parsed body and a non-JSON body degrades to ``{"ok": False, ...}``, so
+    an unattended runner judges replies by ``r.get("ok")`` and never catches.
+    Network errors still raise (after the transient retries).
+The POLICY stays in the consumer's thin wrappers: message splitting, a
+parse_mode-strip retry, a "never raises" dict contract, an edit that must NOT
+fall back to a fresh send because it edits a live bubble. A consumer may adopt
+the client partially — tg/send/answer from here, its own edit/resolve where
+MESSAGE_ID_INVALID, a per-call timeout in the fallback or group-title handling
+needs custom logic. A consumer keeps its own transport only for a contract the
+knobs do not cover: a high-volume broadcaster whose resilience lives in send
+(429 flood control plus a parse_mode strip, None on failure) over the standard
+library's HTTP client, with tests pinning that contract.
 
 MONKEYPATCH CONTRACT (load-bearing): the per-bot test suites patch ``bot._SESSION``
 / ``bot.tg`` / ``bot.send_message`` and expect every cross-call to honour the
@@ -30,70 +39,174 @@ points ``bot.tg`` / ``bot.send_message`` at CALL time — never caching them. Th
 bot keeps thin module-level ``tg`` / ``send_message`` / … that delegate here, so
 ``bot.X`` resolves unchanged and stays patchable. (``send_message`` dispatches
 through ``bot.tg``, and ``edit_message``'s fallback through ``bot.send_message`` —
-the patchable surfaces, NOT ``self``.)
+the patchable surfaces, NOT ``self``.) The per-call knobs travel the same way,
+as the reserved kwargs ``http_timeout`` / ``retries`` of ``bot.tg``, and only
+when given — a wrapper or test double that takes none sees the payload alone.
+The sleeps go through the ``time`` module, so a suite that patches
+``time.sleep`` (via ``bot.time``) sees every wait.
 """
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import requests
 
+from tg_common.tg_files import retry_after_secs
+
+_BACKOFFS = ("fixed", "exponential")
+
+
+@dataclass(frozen=True)
+class Retry429:
+    """How ``TgClient.call`` treats an HTTP 429: sleep the reply's
+    ``parameters.retry_after`` — ``default`` when absent or malformed, never
+    above ``cap`` nor below ``floor`` — and retry, at most ``max_retries``
+    times per call on a budget of its own (a 429 does not consume a transient
+    attempt). Once the budget is spent the 429 takes the normal status path:
+    an ``HTTPError`` with ``raise_on_status``, the parsed body without."""
+    max_retries: int
+    cap: float
+    floor: float = 0.0
+    default: float = 1.0
+
+    def wait(self, body: Any) -> float:
+        return max(self.floor, retry_after_secs(body, default=self.default, cap=self.cap))
+
+
+def _knobs(http_timeout: float | None, retries: int | None) -> dict[str, Any]:
+    """The per-call transport kwargs to forward through ``bot.tg`` — only the
+    ones given, so a wrapper (or a test double) that takes none sees the
+    payload alone."""
+    k: dict[str, Any] = {}
+    if http_timeout is not None:
+        k["http_timeout"] = http_timeout
+    if retries is not None:
+        k["retries"] = retries
+    return k
+
 
 class TgClient:
     def __init__(self, bot_ref: Callable[[], Any], *, default_timeout: float = 40,
-                 transient_retries: int = 1, retry_backoff: float = 0.5) -> None:
+                 transient_retries: int = 1, retry_backoff: float = 0.5,
+                 backoff: str = "fixed", backoff_cap: float = 8.0,
+                 on_429: Retry429 | None = None,
+                 raise_on_status: bool = True) -> None:
         """``bot_ref()`` returns the live bot module (resolved per call → honours
         monkeypatch). ``transient_retries`` = extra attempts after the first on a
         5xx / connection / timeout / non-JSON-200 failure (0 disables); a 4xx
         always raises immediately. ``default_timeout`` is the HTTP timeout for
-        ``session.post``."""
+        ``session.post``; ``call(http_timeout=, retries=)`` overrides both for
+        one call. ``retry_backoff`` is the pause between attempts — as is with
+        ``backoff="fixed"``, doubled per attempt up to ``backoff_cap`` with
+        ``"exponential"``. ``on_429`` adds a wait-and-retry on a 429 (see
+        ``Retry429``); without it a 429 is a 4xx. ``raise_on_status=False``
+        returns the parsed body of ANY status instead of raising (a body that is
+        not JSON becomes ``{"ok": False, "description": "non-json response
+        (status N)"}``), and then only network failures are retried or raised."""
+        if backoff not in _BACKOFFS:
+            raise ValueError(f"backoff must be one of {_BACKOFFS}, not {backoff!r}")
         self._bot_ref = bot_ref
         self._default_timeout = default_timeout
         self._transient_retries = transient_retries
         self._retry_backoff = retry_backoff
+        self._backoff = backoff
+        self._backoff_cap = backoff_cap
+        self._on_429 = on_429
+        self._raise_on_status = raise_on_status
 
-    def call(self, method: str, **payload: Any) -> dict:
+    def _delay(self, i: int) -> float:
+        """The pause after transient attempt ``i`` (0-based) failed."""
+        if self._backoff == "exponential":
+            return min(self._retry_backoff * 2 ** i, self._backoff_cap)
+        return self._retry_backoff
+
+    def _flood_wait(self, b: Any, method: str, body: Any, used: int) -> None:
+        assert self._on_429 is not None
+        wait = self._on_429.wait(body)
+        b.log.warning("tg %s: 429 flood, sleeping %.1fs then retrying (%d/%d)",
+                      method, wait, used, self._on_429.max_retries)
+        time.sleep(wait)
+
+    def call(self, method: str, *, http_timeout: float | None = None,
+             retries: int | None = None, **payload: Any) -> dict:
         """POST a Telegram method. Retries on a transient (5xx / connection /
-        timeout / 200-with-non-JSON-body) failure with a fixed backoff; a 4xx is
-        deterministic and raises immediately so the caller's fallback (e.g.
-        parse_mode strip) can run."""
+        timeout / 200-with-non-JSON-body) failure with the configured backoff; a
+        4xx is deterministic and raises immediately so the caller's fallback (e.g.
+        parse_mode strip) can run. ``http_timeout`` and ``retries`` are reserved
+        transport kwargs, never part of the JSON payload (no Bot API method takes
+        fields of those names); ``None`` means the client's default."""
         b = self._bot_ref()
         url = f"https://api.telegram.org/bot{b.TG_TOKEN}/{method}"
-        attempts = self._transient_retries + 1
+        timeout = self._default_timeout if http_timeout is None else http_timeout
+        attempts = (self._transient_retries if retries is None else retries) + 1
+        flood_left = self._on_429.max_retries if self._on_429 is not None else 0
         last: Exception | None = None
-        for i in range(attempts):
+        i = 0
+        while True:
             try:
-                r = b._SESSION.post(url, json=payload, timeout=self._default_timeout)
+                r = b._SESSION.post(url, json=payload, timeout=timeout)
+                status = getattr(r, "status_code", None)
+                if not self._raise_on_status:
+                    try:
+                        data = r.json()
+                    except ValueError:
+                        # A proxy / CDN error page is HTML, not JSON. Callers on
+                        # this path judge replies by .get("ok") — give them that.
+                        b.log.warning("tg %s: non-JSON response (status %s)", method, status)
+                        return {"ok": False,
+                                "description": f"non-json response (status {status})"}
+                    if status == 429 and flood_left > 0:
+                        flood_left -= 1
+                        self._flood_wait(b, method, data,
+                                         self._on_429.max_retries - flood_left)
+                        continue
+                    return data
+                if status == 429 and flood_left > 0:
+                    try:
+                        body = r.json()
+                    except ValueError:
+                        body = None
+                    flood_left -= 1
+                    self._flood_wait(b, method, body,
+                                     self._on_429.max_retries - flood_left)
+                    continue
                 r.raise_for_status()
                 return r.json()
             except requests.HTTPError as e:
-                status = e.response.status_code if e.response is not None else None
+                status = getattr(e.response, "status_code", None)
                 if status is not None and status < 500:
                     raise  # 4xx — deterministic, no point retrying
-                last = e
+                last, what = e, f"HTTP {status}"
             except (requests.ConnectionError, requests.Timeout) as e:
-                last = e
+                last, what = e, type(e).__name__
             except requests.JSONDecodeError as e:
                 # A 200 whose body isn't JSON (middlebox/proxy HTML) is
                 # transient in nature — retry it like a 5xx.
-                last = e
-            if i + 1 < attempts:
-                time.sleep(self._retry_backoff)
-        assert last is not None
-        raise last
+                last, what = e, "non-JSON body"
+            i += 1
+            if i >= attempts:
+                raise last
+            delay = self._delay(i - 1)
+            b.log.warning("tg %s transient (attempt %d/%d): %s, retry in %.1fs",
+                          method, i, attempts, what, delay)
+            time.sleep(delay)
 
     def send_message(self, chat_id: int, text: str, *,
                      reply_markup: dict[str, Any] | None = None,
                      reply_to: int | None = None,
-                     entities: list[dict[str, Any]] | None = None) -> dict:
+                     entities: list[dict[str, Any]] | None = None,
+                     http_timeout: float | None = None,
+                     retries: int | None = None) -> dict:
         """sendMessage with HTML, truncation and preview off. ``entities`` (e.g. a
         server-side ``text_mention``) is authoritative — when given, parse_mode is
         dropped (you can't combine them), and entities that no longer fit a
         truncated text entirely are dropped (TG would 400 the whole send
         otherwise). ``reply_to`` links the message but still sends if the target
-        is gone (allow_sending_without_reply)."""
+        is gone (allow_sending_without_reply). ``http_timeout`` / ``retries``
+        ride through ``bot.tg`` to ``call`` for this send only."""
         b = self._bot_ref()
         truncated = b._truncate(text)
         payload: dict[str, Any] = {"chat_id": chat_id, "text": truncated,
@@ -118,21 +231,26 @@ class TgClient:
         if reply_to is not None:
             payload["reply_to_message_id"] = reply_to
             payload["allow_sending_without_reply"] = True
-        return b.tg("sendMessage", **payload)
+        return b.tg("sendMessage", **payload, **_knobs(http_timeout, retries))
 
     def edit_message(self, chat_id: int, msg_id: int, text: str, *,
-                     reply_markup: dict[str, Any] | None = None) -> dict | None:
+                     reply_markup: dict[str, Any] | None = None,
+                     http_timeout: float | None = None,
+                     retries: int | None = None) -> dict | None:
         """editMessageText with graceful handling: a benign "not modified" → None;
         a gone/uneditable target → fall back to a fresh send_message (so the content
-        still lands); any other HTTPError → warn + None."""
+        still lands); any other HTTPError → warn + None. ``http_timeout`` /
+        ``retries`` apply to the edit AND the fallback send (a consumer that
+        passes them must accept them in its ``send_message`` wrapper)."""
         b = self._bot_ref()
+        knobs = _knobs(http_timeout, retries)
         payload: dict[str, Any] = {"chat_id": chat_id, "message_id": msg_id,
                                    "text": b._truncate(text), "parse_mode": "HTML",
                                    "disable_web_page_preview": True}
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         try:
-            return b.tg("editMessageText", **payload)
+            return b.tg("editMessageText", **payload, **knobs)
         except requests.HTTPError as e:
             body = ""
             try:
@@ -144,7 +262,7 @@ class TgClient:
             if ("message to edit not found" in body
                     or "message can't be edited" in body):
                 try:
-                    return b.send_message(chat_id, text, reply_markup=reply_markup)
+                    return b.send_message(chat_id, text, reply_markup=reply_markup, **knobs)
                 except Exception:
                     b.log.exception("edit fallback send failed")
                     return None

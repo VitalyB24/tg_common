@@ -28,7 +28,7 @@ English version: [README.md](README.md)
 
 | Модуль | Назначение |
 |---|---|
-| `tg_client` | HTTP-транспорт Bot API: пул `requests.Session`, ретраи, обрезка сообщений |
+| `tg_client` | HTTP-транспорт Bot API: POST `tg()` с повторами при сбоях сети (фиксированная или экспоненциальная пауза), необязательным ожиданием и повтором при 429, таймаутом и числом попыток на вызов, режимом без исключений для тех, кто судит об ответе по `ok`; поверх — send / edit с запасной отправкой / answer-callback / getChat |
 | `tg_files` | Multipart-загрузки (`sendDocument`, `sendPhoto`, …) с лимитом подписи и ретраями, скачивание через `getFile`, `retry_after` ответа 429 |
 | `tg_auth` | Авторизация 3-в-1: ENV-whitelist + одноразовый `/auth <код>` с персистом; `/whoami`, `/revoke`; анти-brute-force backoff |
 | `tg_admin` | Владельческое inline-меню `adm:*`: кто подключён, отозвать гостя, рестарт, опциональные update-хуки |

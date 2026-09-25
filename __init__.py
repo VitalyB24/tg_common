@@ -1,8 +1,8 @@
 """Shared modules for the 7 personal Telegram bots (single source of truth).
 
 Contains tg_auth (auth-by-code + exponential brute-force backoff), tg_admin
-(inline owner admin menu), tg_client (shared Bot-API transport for the bots
-whose layer is genuinely identical), tg_util (truncate / tag-safe HTML cut /
+(inline owner admin menu), tg_client (the shared Bot-API transport, with the
+retry / 429 / timeout policy set per bot), tg_util (truncate / tag-safe HTML cut /
 atomic JSON write), log_redact (token/secret scrubbing for bot.log), tg_chart
 (lazy matplotlib PNG bar charts), self_restart (the detached restart trigger
 and the POSIX restart marker), bot_runtime (crash logging, HTTP session,

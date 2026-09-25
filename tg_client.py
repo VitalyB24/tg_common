@@ -25,8 +25,9 @@ The POLICY stays in the consumer's thin wrappers: message splitting, a
 parse_mode-strip retry, a "never raises" dict contract, an edit that must NOT
 fall back to a fresh send because it edits a live bubble. A consumer may adopt
 the client partially — tg/send/answer from here, its own edit/resolve where
-MESSAGE_ID_INVALID, a per-call timeout in the fallback or group-title handling
-needs custom logic. A consumer keeps its own transport only for a contract the
+MESSAGE_ID_INVALID, a per-call timeout in the fallback, a not-ok body deciding
+the fallback (no exceptions on this path) or group-title handling needs
+custom logic. A consumer keeps its own transport only for a contract the
 knobs do not cover: a high-volume broadcaster whose resilience lives in send
 (429 flood control plus a parse_mode strip, None on failure) over the standard
 library's HTTP client, with tests pinning that contract.

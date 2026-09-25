@@ -1,10 +1,10 @@
 """File transfer over the Bot API: multipart uploads (``sendDocument``,
 ``sendPhoto``, …) and downloads via ``getFile``.
 
-The consumers' text transports stay their own (their retry and fallback
-policies differ on purpose); the multipart edge, however, was the same POST
-in every bot. ``upload`` returns the parsed Telegram reply and lets the caller
-keep its contract on top of it: return a bool, return the reply or None, or
+The text transport is ``tg_client`` (its retry, 429 and timeout policy set
+per consumer); the multipart edge was the same POST in every bot. ``upload``
+returns the parsed Telegram reply and lets the caller keep its contract on
+top of it: return a bool, return the reply or None, or
 raise on an HTTP error.
 """
 from __future__ import annotations

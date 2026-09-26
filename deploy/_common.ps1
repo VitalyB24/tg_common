@@ -308,3 +308,60 @@ function Write-TaskState($Entry, $Log) {
         Get-Content -LiteralPath $logf -Tail 8 -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { & $Log ('  ' + $_) }
     }
 }
+
+function Get-FullPath([string]$Path) {
+    # .NET resolves a relative path against the process directory, not the
+    # PowerShell location; this resolves it the PowerShell way, existing or not.
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
+function Add-ReportLine([string]$Path, [string]$Line) {
+    # Append one line to a report file that another process may be reading.
+    # Add-Content opens the file exclusively: while the caller that launched
+    # the elevated run re-reads the report (once a second, to echo it), or an
+    # editor or a tail holds it, the append fails with "used by another
+    # process" and the line is simply lost (that is how the code line of one
+    # bot went missing from a restart report). This append shares the file
+    # ReadWrite, so a reader never blocks it and is never blocked by it; the
+    # short retry covers a tool that opened the file exclusively. UTF-8 with a
+    # BOM on the first line, as Add-Content -Encoding utf8 wrote it, so a plain
+    # Get-Content still reads the non-ASCII log lines right. Returns whether
+    # the line landed.
+    $full = Get-FullPath $Path
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Line + "`r`n")
+    for ($try = 0; $try -lt 20; $try++) {
+        try {
+            $fs = [IO.File]::Open($full, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            try {
+                if ($fs.Position -eq 0) { $fs.Write([byte[]](0xEF, 0xBB, 0xBF), 0, 3) }
+                $fs.Write($bytes, 0, $bytes.Length)
+            } finally { $fs.Dispose() }
+            return $true
+        } catch {
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    return $false
+}
+
+function Read-ReportLines([string]$Path) {
+    # The complete lines of a report that another process keeps appending to.
+    # Opened with FileShare ReadWrite, so this read never denies the writer its
+    # append (Get-Content shares Read only). A trailing fragment without its
+    # newline is still being written and is left for the next read. Throws
+    # when the file cannot be opened at all; the caller decides what to do.
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    $full = Get-FullPath $Path
+    $fs = [IO.File]::Open($full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+        try { $text = $sr.ReadToEnd() } finally { $sr.Dispose() }
+    } finally { $fs.Dispose() }
+    if (-not $text) { return @() }
+    $parts = @($text -split "`r?`n")
+    if (-not $text.EndsWith("`n")) {
+        if ($parts.Count -le 1) { return @() }
+        $parts = @($parts[0..($parts.Count - 2)])
+    }
+    return @($parts | Where-Object { $_ -ne '' })
+}

@@ -37,9 +37,12 @@ $ErrorActionPreference = 'Continue'
 . "$PSScriptRoot\_common.ps1"
 
 function Write-ReportTail([string]$Path, [int]$Shown) {
-    # Print the report lines not shown yet; returns the new count.
+    # Print the report lines not shown yet; returns the new count. The read
+    # shares the file with the elevated writer (Read-ReportLines), so this echo
+    # never makes one of its appends fail; a read that cannot open the file at
+    # all just waits for the next tick.
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $Shown }
-    $lines = @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)
+    try { $lines = @(Read-ReportLines $Path) } catch { return $Shown }
     if ($lines.Count -gt $Shown) {
         $lines[$Shown..($lines.Count - 1)] | ForEach-Object { Write-Host $_ }
         return $lines.Count
@@ -90,7 +93,8 @@ if (-not (Test-Admin)) {
 function Log($msg) {
     $line = '{0} {1}' -f (Get-Date -Format 'HH:mm:ss'), $msg
     Write-Host $line
-    if ($ReportFile) { Add-Content -Path $ReportFile -Value $line -Encoding utf8 }
+    # Retried append: the caller reads the report while this run writes it.
+    if ($ReportFile) { [void](Add-ReportLine $ReportFile $line) }
 }
 
 Log ("elevated as " + (whoami))

@@ -54,7 +54,7 @@ scripts for Windows Scheduled Tasks are described in
 
 | Module | Purpose |
 |---|---|
-| `testing` | What the bots' test suites share: the fake transport that records outgoing calls, the auth store pointed at a temp file, thread-pool doubles, accessors over the recorded calls |
+| `testing` | What the bots' test suites share: the fake transport that records outgoing calls, the auth store pointed at a temp file, thread-pool doubles, accessors over the recorded calls, the network guard (no test leaves the process; the report redacts the bot token) and the attribute tripwire (a swapped-in object whose first use fails with a hint) |
 
 ## How the bots consume it
 

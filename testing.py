@@ -18,10 +18,43 @@ the folder holding tg_common on sys.path:
         pool = DummyPool()
         monkeypatch.setattr(bot, "TURN_POOL", pool)
         return bot, sent, pool
+
+Two suite-wide guards live here as well: `no_real_network`, a fixture that
+blocks every way out of the process and fails the test that tried (naming the
+target, bot token redacted), and `attribute_tripwire`, which swaps a module
+attribute for an object whose first use fails with a hint - the bots use it for
+the file database next to bot.py. Binding the fixture to a module-level name
+registers it in a conftest (an assignment, not an import: a test parameter of
+the same name would otherwise trip ruff F811); wrap it in an autouse fixture to
+cover the whole suite:
+
+    from tg_common import testing as tg_testing
+
+    no_real_network = tg_testing.no_real_network   # registers the shared fixture here
+
+    @pytest.fixture(autouse=True)
+    def _no_real_network(no_real_network):
+        yield no_real_network
+
+    @pytest.fixture(autouse=True)
+    def _no_live_db(monkeypatch):
+        import bot
+        yield tg_testing.attribute_tripwire(monkeypatch, bot, "_conn",
+                                            "give the test its own connection: db.connect(':memory:')")
+
+A blocked call surfaces as the real offline error; a test that let one through
+is reported as an ERROR at teardown ("test attempted real network I/O: ...").
 """
 from __future__ import annotations
 
+import re
+import socket
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterable
+
+import pytest
+import requests
 
 _DEFAULT_DYNAMIC = frozenset({555})
 
@@ -134,3 +167,79 @@ def acks(sent: list) -> list[dict]:
 def submitted(pool: DummyPool) -> list[str]:
     """The names of the functions submitted to a DummyPool, in order."""
     return [name for name, _, _ in pool.submits]
+
+
+# ----------------------------------------------------------------- suite guards
+
+_BOT_TOKEN_IN_URL = re.compile(r"/bot\d+:[\w-]+/")
+
+
+def redact_bot_token(target) -> str:
+    """A Bot-API URL carries the token in its path; a report must never echo it."""
+    return _BOT_TOKEN_IN_URL.sub("/bot***/", str(target))
+
+
+def block_real_network(monkeypatch) -> list[str]:
+    """Replace every way out of the process - a DNS lookup (the first step of any
+    requests/urllib call), a raw socket connect, requests.Session.request and
+    urllib.request.urlopen - by a stub that records the target and raises what
+    the real call raises offline. Returns the list the stubs record into
+    (`"<where> <target>"`, the bot token redacted)."""
+    attempts: list[str] = []
+
+    def _stub(where, target_of, exc):
+        def blocked(*args, **kwargs):
+            attempts.append(f"{where} {target_of(*args, **kwargs)}")
+            raise exc(f"tests must not use the network: {where}")
+        return blocked
+
+    monkeypatch.setattr(socket, "getaddrinfo",
+                        _stub("socket.getaddrinfo", lambda host, *a, **k: host,
+                              socket.gaierror))
+    monkeypatch.setattr(socket.socket, "connect",
+                        _stub("socket.connect", lambda self, address, *a, **k: address,
+                              OSError))
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        _stub("urllib.request.urlopen",
+                              lambda url, *a, **k: redact_bot_token(getattr(url, "full_url", url)),
+                              urllib.error.URLError))
+    monkeypatch.setattr(requests.Session, "request",
+                        _stub("requests",
+                              lambda self, method, url, *a, **k: f"{method} {redact_bot_token(url)}",
+                              requests.ConnectionError))
+    return attempts
+
+
+@pytest.fixture
+def no_real_network(monkeypatch):
+    """No test may leave the process. Production code swallows the offline errors
+    by design (a retry, then a warning), so blocking alone would leave such a
+    test GREEN and slow: the teardown fails the test that tried (pytest reports
+    it as an ERROR at teardown), naming every target. A test that must provoke a
+    blocked call on purpose clears the list this fixture yields."""
+    attempts = block_real_network(monkeypatch)
+    yield attempts
+    if attempts:
+        pytest.fail("test attempted real network I/O: " + "; ".join(attempts))
+
+
+class Tripwire:
+    """Stand-in for a module attribute: the first attribute access IS the failure."""
+
+    def __init__(self, label: str, hint: str):
+        self._label = label
+        self._hint = hint
+
+    def __getattr__(self, name):
+        raise AssertionError(f"test reached {self._label}.{name} - {self._hint}")
+
+
+def attribute_tripwire(monkeypatch, module, name: str, hint: str) -> Tripwire:
+    """Swap `module.<name>` for a Tripwire for the duration of the test: the first
+    attribute access on it fails with `<module>.<name>.<attr>` and the hint (what
+    the test should have put there instead). A test that monkeypatches the
+    attribute itself afterwards wins - its monkeypatch runs later. Returns the
+    tripwire so a fixture can yield it."""
+    tripwire = Tripwire(f"{module.__name__}.{name}", hint)
+    monkeypatch.setattr(module, name, tripwire)
+    return tripwire

@@ -14,8 +14,8 @@ callback payloads), tg_paging (page math and the navigation row of inline
 lists), kb_refresh (re-docking the bottom reply keyboard on start by
 fingerprint), db (SQLite connect knobs, schema helpers, a key-value settings
 table), jsonstore (tolerant JSON loading, atomic saving) and testing (the
-fake transport, auth-store isolation and pool doubles the suites share). The
-deploy/ folder holds the shared
+fake transport, auth-store isolation, pool doubles, the network guard and the
+attribute tripwire the suites share). The deploy/ folder holds the shared
 Windows Scheduled-Task scripts driven by a machine manifest. Each bot keeps a thin shim
 (e.g. tg_auth.py / tg_admin.py) that aliases to these via sys.modules, so
 `import tg_auth` resolves here and any test attribute-patching targets the real

@@ -68,13 +68,16 @@ class TokenRegistry:
         """Mint a fresh unique token, store `value` under it, evict oldest if
         over cap, return the token."""
         with self._lock:
-            while True:
+            for _ in range(64):
                 tok = self._mint()
                 if tok not in self._store:
                     break
+            else:
+                # Spinning here would hold the lock against every other caller.
+                raise RuntimeError("token registry: no fresh token after 64 attempts")
             self._store[tok] = value
             if self._cap_getter is not None:
-                cap = self._cap_getter()
+                cap = max(1, self._cap_getter())   # never evict the token just minted
                 while len(self._store) > cap:
                     self._store.pop(next(iter(self._store)))
         return tok

@@ -165,7 +165,9 @@ def test_trigger_self_restart_spawn_ok_returns_process(monkeypatch):
     res = trigger_self_restart(r"C:\x\r.ps1", "555", log=log, extra_args={"Bot": "demo"})
     assert res.returncode == 0
     assert "-NotifyChatId 555 -Bot demo" in seen["cmd"]
-    assert seen["capture_output"] is True and seen["text"] is True and seen["timeout"] == 15
+    assert seen["capture_output"] is True and seen["timeout"] == 15
+    # text output decoded in the OEM code page on Windows, never raising on a stray byte
+    assert seen["encoding"] == ("oem" if os.name == "nt" else "utf-8") and seen["errors"] == "replace"
     assert log.records == [("info", "self-restart spawn ok")]
 
 

@@ -39,7 +39,8 @@ def install_crash_logging(log: logging.Logger, crash_log_path) -> None:
         _CRASH_FILES.append(fh)
         faulthandler.enable(file=fh)
     except Exception:
-        log.debug("faulthandler enable failed", exc_info=True)
+        log.warning("faulthandler enable failed (a hard crash would leave no trace)",
+                    exc_info=True)
 
     def _excepthook(exc_type, exc, tb):
         if issubclass(exc_type, KeyboardInterrupt):
@@ -148,13 +149,16 @@ def setup_logging(path, *, make_formatter: Callable[[], logging.Formatter],
     the root already has handlers — and then re-formats those handlers too."""
     if pytest_stem and "pytest" in sys.modules:
         path = temp_log_path(pytest_stem)
+    # delay=True: the file opens on the first emit, so on the default path
+    # (basicConfig a no-op) an unattached handler never holds the log open.
     handler = logging.handlers.RotatingFileHandler(
-        str(path), maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
+        str(path), maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8", delay=True)
     handler.setFormatter(make_formatter())
     root = logging.getLogger()
     if replace_root_handlers:
         for h in list(root.handlers):
             root.removeHandler(h)
+            h.close()   # a dropped file handler must release the log file
         root.addHandler(handler)
         root.setLevel(level)
     else:

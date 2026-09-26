@@ -26,10 +26,19 @@ param(
 $ErrorActionPreference = 'Continue'
 . "$PSScriptRoot\_common.ps1"
 
-$m = Read-Manifest (Get-ManifestPath $Manifest)
-$e = Get-BotEntry $m $Bot
-$logFile = Join-Path $e.dir 'self-restart.log'
+# Until the manifest names the bot folder, log under the temp dir: a failure in
+# the two lines below used to leave no file and no notice while the bot had
+# already logged "self-restart spawn ok".
+$logFile = Join-Path $env:TEMP ("self-restart-" + $Bot + ".log")
 function Log($msg) { Add-Content -Path $logFile -Value ("{0} {1}" -f (Get-Date -Format s), $msg) -Encoding utf8 }
+try {
+    $m = Read-Manifest (Get-ManifestPath $Manifest)
+    $e = Get-BotEntry $m $Bot
+} catch {
+    Log ("FATAL before the bot log exists: " + $_)
+    throw
+}
+$logFile = Join-Path $e.dir 'self-restart.log'
 
 Log "=== self-restart requested; sleeping ${DelaySeconds}s to flush reply ==="
 Start-Sleep -Seconds $DelaySeconds

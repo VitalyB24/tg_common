@@ -164,7 +164,8 @@ def test_prune_drops_expired_block_entries(tmp_path):
     assert 5 in a._blocked_until
     a.try_auth(6, "/auth WRONG", now=t + first + 1)   # a different chat, past chat 5's window
     assert 5 not in a._blocked_until
-    assert 5 not in a._attempts
+    # chat 5's attempt history is dropped at block time already (try_auth); the prune
+    # of an expired, incomplete history is pinned in tests/test_coverage_holes.py
 
 
 def test_prune_preserves_escalation_memory(tmp_path):
@@ -209,7 +210,7 @@ def test_save_is_atomic_no_tmp_leftover(tmp_path):
     store = tmp_path / "auth.json"
     assert store.exists()
     assert json.loads(store.read_text(encoding="utf-8"))["chat_ids"] == [321]
-    assert not (tmp_path / "auth.json.tmp").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["auth.json"]   # no temp sibling of any name
     assert TgAuth(set(), "SECRET", store).is_authorized(321)
 
 

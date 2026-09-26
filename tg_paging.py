@@ -69,6 +69,9 @@ def _btn(text: str, data: str) -> dict:
     return {"text": text, "callback_data": data}
 
 
+_NAV_STYLES = ("wrap", "edges", "arrows", "arrows_self", "arrows_inert", "chevrons", "labels")
+
+
 def nav_row(page: int, total_pages: int, cb: Callable[[int], str], *,
             style: str = "wrap", noop_cb: str = "noop", on_fav: bool = False,
             prev_label: str = "", next_label: str = "") -> list[dict] | None:
@@ -91,6 +94,8 @@ def nav_row(page: int, total_pages: int, cb: Callable[[int], str], *,
       labels       `prev_label` · `next_label`, only the applicable ones, no
                    counter (e.g. «⏫ Newer» / «📥 Older ↓»)
     """
+    if style not in _NAV_STYLES:
+        raise ValueError(f"unknown nav_row style: {style!r}")
     if total_pages <= 1:
         return None
     counter = f"{page + 1}/{total_pages}"

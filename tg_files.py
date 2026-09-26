@@ -57,7 +57,9 @@ def upload(session, token: str, method: str, field: str, file, *, chat_id,
             if status is not None and status < 500:
                 raise  # 4xx — deterministic, no point retrying
             last = e
-        except (requests.ConnectionError, requests.Timeout) as e:
+        except (requests.ConnectionError, requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ContentDecodingError) as e:
             last = e
         else:
             try:

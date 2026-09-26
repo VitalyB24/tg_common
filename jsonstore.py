@@ -104,10 +104,13 @@ class JsonStore:
             return True
 
     def update(self, fn: Callable[[object], object | None]) -> bool:
-        """fn(obj) mutates the cached object in place (or returns a replacement);
-        the result is saved. Returns whether the save succeeded."""
+        """fn(obj) mutates a copy of the cached object in place (or returns a
+        replacement); the result is saved and, on success, becomes the cache.
+        Returns whether the save succeeded."""
         with self._lock:
-            obj = self.load()
+            # fn works on a copy: a failed save leaves the cache at the last good
+            # (saved) state, as promised; save() installs the copy on success.
+            obj = copy.deepcopy(self.load())
             new = fn(obj)
             return self.save(obj if new is None else new)
 

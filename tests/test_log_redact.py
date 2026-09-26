@@ -34,7 +34,7 @@ def test_redactor_masks_token_url():
 def test_redactor_masks_url_even_without_known_token():
     r = make_redactor(None)  # token unknown — still mask the URL form
     out = r(f"connection to {URL} refused")
-    assert "AAE" not in out
+    assert TOKEN not in out
     assert "/bot<redacted>" in out
 
 

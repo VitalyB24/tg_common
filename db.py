@@ -51,8 +51,20 @@ def tx(open_conn: Callable[[], sqlite3.Connection]):
     rolled back on an exception, and closed either way."""
     con = open_conn()
     try:
-        with con:
-            yield con
+        if con.isolation_level is None:
+            # An autocommit connection: `with con:` would neither commit nor
+            # roll back, so run the block in an explicit transaction.
+            con.execute("BEGIN")
+            try:
+                yield con
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+            else:
+                con.execute("COMMIT")
+        else:
+            with con:
+                yield con
     finally:
         con.close()
 
@@ -140,10 +152,12 @@ class KVStore:
 
     def get_flag(self, conn: sqlite3.Connection, key: str, default: bool = False) -> bool:
         """'1' is True, any other stored value is False, an absent key is `default`."""
-        raw = self.get(conn, key)
-        if raw is None:
-            return default
-        return raw == "1"
+        row = conn.execute(f"SELECT value FROM {self.table} WHERE key=?", (key,)).fetchone()
+        if row is not None:
+            return row[0] == "1"
+        if key in self.defaults:
+            return self.defaults[key] == "1"
+        return default   # absent: `default` under every `missing` policy ("" included)
 
     def set_flag(self, conn: sqlite3.Connection, key: str, on: bool) -> None:
         self.set(conn, key, "1" if on else "0")

@@ -96,9 +96,14 @@ def refresh_reply_keyboards(*, chat_ids: Iterable[int],
             if _legacy_equal(stored, fp):
                 prints[key] = fp
                 continue
-            if send(cid, text, kb) is None:
-                # A failed send must not record the fingerprint, or the next
-                # start would compare equal and the user never gets the push.
+            r = send(cid, text, kb)
+            if r is None or (isinstance(r, dict) and not r.get("ok", True)):
+                # A failed send (None, or a {"ok": false} body from a client that
+                # does not raise on status) must not record the fingerprint, or
+                # the next start would compare equal and the user never gets the
+                # push; one more push on a later start is the cheaper failure.
+                log.warning("kb_refresh: push to chat=%s failed (%s), will retry on the next start",
+                            cid, "no reply" if r is None else r.get("description", "not ok"))
                 continue
             prints[key] = fp
             changed += 1

@@ -181,7 +181,11 @@ class TgClient:
                 if status is not None and status < 500:
                     raise  # 4xx — deterministic, no point retrying
                 last, what = e, f"HTTP {status}"
-            except (requests.ConnectionError, requests.Timeout) as e:
+            except (requests.ConnectionError, requests.Timeout,
+                    requests.exceptions.ChunkedEncodingError,
+                    requests.exceptions.ContentDecodingError) as e:
+                # A body cut or corrupted mid-transfer is network noise like a
+                # dropped connection: retry it.
                 last, what = e, type(e).__name__
             except requests.JSONDecodeError as e:
                 # A 200 whose body isn't JSON (middlebox/proxy HTML) is
@@ -216,8 +220,11 @@ class TgClient:
             if truncated != text:
                 # An entity reaching past the truncated end makes TG reject the
                 # WHOLE send with a 400 (and the send path has no fallback).
+                # Entity offsets and lengths are UTF-16 code units (Bot API), so
+                # the cut text is measured the same way, not in code points.
+                end_units = len(truncated.encode("utf-16-le")) // 2
                 kept = [e for e in entities
-                        if e.get("offset", 0) + e.get("length", 0) <= len(truncated)]
+                        if e.get("offset", 0) + e.get("length", 0) <= end_units]
                 if len(kept) != len(entities):
                     b.log.warning("send_message: dropped %d/%d entities beyond "
                                   "the truncated text",

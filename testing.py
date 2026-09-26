@@ -28,10 +28,15 @@ _DEFAULT_DYNAMIC = frozenset({555})
 
 def fake_tg(sent: list, *, message_id: int = 999, ok: bool = True) -> Callable[..., dict]:
     """A stand-in for the bot's `tg(method, **kw)` transport: records
-    `(method, kw)` into `sent` and answers like a successful sendMessage."""
+    `(method, kw)` into `sent` and answers like a successful sendMessage (with
+    ``ok=False``, like a failed one: no result, an error code)."""
     def _tg(method, **kw):
         sent.append((method, kw))
-        return {"ok": ok, "result": {"message_id": message_id}}
+        if not ok:
+            # The Bot API shape of a failure (what a client with raise_on_status=False
+            # hands back): no `result`, an error code and a description.
+            return {"ok": False, "error_code": 400, "description": "Bad Request: fake_tg(ok=False)"}
+        return {"ok": True, "result": {"message_id": message_id}}
     return _tg
 
 

@@ -140,8 +140,12 @@ def trigger_self_restart(ps1_path, notify_chat_id, *, log, redact=str,
                                        emit_return_value=emit_return_value,
                                        extra_args=extra_args)
     try:
+        # powershell.exe writes a pipe in the OEM code page; text=True would decode
+        # it as ANSI (mojibake, and a byte undefined there kills the reader thread
+        # and loses the output). Decode as OEM, never raise on a stray byte.
         res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd],
-                             timeout=timeout, capture_output=True, text=True)
+                             timeout=timeout, capture_output=True,
+                             encoding="oem" if os.name == "nt" else "utf-8", errors="replace")
     except Exception as e:
         log.error("self-restart spawn exception: %s", redact(e), exc_info=True)
         return None

@@ -16,7 +16,8 @@ def test_fake_tg_records_and_answers_like_send_message():
     r = tg("sendMessage", chat_id=5, text="hi")
     assert r == {"ok": True, "result": {"message_id": 999}}
     assert sent == [("sendMessage", {"chat_id": 5, "text": "hi"})]
-    assert fake_tg([], message_id=1, ok=False)("x") == {"ok": False, "result": {"message_id": 1}}
+    failed = fake_tg([], message_id=1, ok=False)("x")
+    assert failed["ok"] is False and "result" not in failed and failed["error_code"] == 400
 
 
 def test_install_fake_tg_patches_the_bot_attribute(monkeypatch):

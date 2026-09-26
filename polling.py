@@ -32,7 +32,9 @@ def backoff_delay(consec_errors: int, *, base: float = 3, cap: float = 30) -> fl
     … capped. ``consec_errors`` counts the failure about to be slept on (1 =
     the first). A clean poll resets the caller's counter, so the ladder
     restarts at the base."""
-    return min(base * (2 ** (consec_errors - 1)), cap)
+    # The exponent is clamped: with a float base, ``base * 2 ** 1024`` raises
+    # OverflowError on the 1025th consecutive failure (hours of outage).
+    return min(base * (2 ** min(consec_errors - 1, 30)), cap)
 
 
 def get_updates(session, token: str, *, params: dict, http_timeout: float,
@@ -62,6 +64,12 @@ def drain_backlog(fetch: Callable[[], dict], *, log, redact: Callable[[object], 
     for attempt in range(1, attempts + 1):
         try:
             r = fetch()
+            if not r.get("ok", True):
+                # A {"ok": false} body (409 conflict, 401, a JSON 5xx) is a failed
+                # drain, not an empty backlog: raise into the attempts ladder so the
+                # caller sees ok=False and skips the backlog instead of replaying
+                # it from offset None.
+                raise RuntimeError(f"getUpdates not ok: {r.get('error_code')} {r.get('description')}")
             updates = r.get("result") or []
             offset = (updates[-1]["update_id"] + 1) if updates else None
             return offset, updates, True

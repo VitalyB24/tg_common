@@ -215,7 +215,9 @@ function Get-BotKeyboard($Manifest, $Entry, $Log) {
     try {
         $py = Get-PythonExe $Manifest 'python.exe'
         Push-Location -LiteralPath $Entry.dir
-        try { $raw = @(& $py -c $Entry.keyboard_python 2>&1) } finally { Pop-Location }
+        # The code goes in on stdin: `-c "<code>"` lets PowerShell 5.1 hand nested
+        # double quotes to python.exe unescaped (a silent SyntaxError, no keyboard).
+        try { $raw = @($Entry.keyboard_python | & $py - 2>&1) } finally { Pop-Location }
         $code = $LASTEXITCODE
         # 2>&1 delivers the stderr lines as error records among the stdout strings.
         $out = @($raw | Where-Object { $_ -is [string] }) -join ''

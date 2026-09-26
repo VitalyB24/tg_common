@@ -84,9 +84,13 @@ def test_make_session_mounts_pooled_adapters():
 def _restore_hooks(monkeypatch):
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
-    yield
     import faulthandler
-    faulthandler.disable()
+    was_enabled = faulthandler.is_enabled()
+    yield
+    if was_enabled:
+        faulthandler.enable(file=sys.__stderr__)   # back to what pytest's plugin had on
+    else:
+        faulthandler.disable()
     for fh in bot_runtime._CRASH_FILES:
         try:
             fh.close()

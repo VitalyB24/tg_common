@@ -19,42 +19,54 @@ the folder holding tg_common on sys.path:
         monkeypatch.setattr(bot, "TURN_POOL", pool)
         return bot, sent, pool
 
-Two suite-wide guards live here as well: `no_real_network`, a fixture that
+Three suite-wide guards live here as well: `no_real_network`, a fixture that
 blocks every way out of the process and fails the test that tried (naming the
-target, bot token redacted), and `attribute_tripwire`, which swaps a module
+target, bot tokens redacted); `attribute_tripwire`, which swaps a module
 attribute for an object whose first use fails with a hint - the bots use it for
-the file database next to bot.py. Binding the fixture to a module-level name
-registers it in a conftest (an assignment, not an import: a test parameter of
-the same name would otherwise trip ruff F811); wrap it in an autouse fixture to
-cover the whole suite:
+the file database next to bot.py or its connection factory; and
+`no_hard_exit`, a session fixture that turns os._exit into a failure instead of
+the silent end of the run. Binding a fixture to a module-level name registers
+it in a conftest (an assignment, not an import: a test parameter of the same
+name would otherwise trip ruff F811); wrap it in an autouse fixture to cover
+the whole suite:
 
     from tg_common import testing as tg_testing
 
-    no_real_network = tg_testing.no_real_network   # registers the shared fixture here
+    no_real_network = tg_testing.no_real_network   # registers the shared fixtures here
+    no_hard_exit = tg_testing.no_hard_exit
 
     @pytest.fixture(autouse=True)
     def _no_real_network(no_real_network):
         yield no_real_network
 
+    @pytest.fixture(autouse=True, scope="session")
+    def _no_hard_exit(no_hard_exit):
+        yield no_hard_exit
+
     @pytest.fixture(autouse=True)
-    def _no_live_db(monkeypatch):
+    def _no_live_db(request, monkeypatch):
         import bot
         yield tg_testing.attribute_tripwire(monkeypatch, bot, "_conn",
-                                            "give the test its own connection: db.connect(':memory:')")
+                                            "give the test its own connection: db.connect(':memory:')",
+                                            request=request)
 
 A blocked call surfaces as the real offline error; a test that let one through
 is reported as an ERROR at teardown ("test attempted real network I/O: ...").
 """
 from __future__ import annotations
 
-import re
+import os
 import socket
+import sys
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
 
 import pytest
 import requests
+
+from tg_common.log_redact import make_redactor
 
 _DEFAULT_DYNAMIC = frozenset({555})
 
@@ -171,12 +183,14 @@ def submitted(pool: DummyPool) -> list[str]:
 
 # ----------------------------------------------------------------- suite guards
 
-_BOT_TOKEN_IN_URL = re.compile(r"/bot\d+:[\w-]+/")
+_redact = make_redactor(mask="***")
 
 
 def redact_bot_token(target) -> str:
-    """A Bot-API URL carries the token in its path; a report must never echo it."""
-    return _BOT_TOKEN_IN_URL.sub("/bot***/", str(target))
+    """A report must never echo a bot token. The same masking as the bots' logs
+    (tg_common.log_redact): the Bot-API URL form becomes /bot***, and a bare
+    token of any bot becomes <redacted-token>."""
+    return _redact(target)
 
 
 def block_real_network(monkeypatch) -> list[str]:
@@ -184,28 +198,47 @@ def block_real_network(monkeypatch) -> list[str]:
     requests/urllib call), a raw socket connect, requests.Session.request and
     urllib.request.urlopen - by a stub that records the target and raises what
     the real call raises offline. Returns the list the stubs record into
-    (`"<where> <target>"`, the bot token redacted)."""
+    (`"<where> <target>"`, bot tokens redacted).
+
+    socket.socketpair() keeps working: on Windows it is a loopback listen plus
+    a connect inside this process (asyncio makes one for every event loop), so
+    that one connect goes through; any other connect, loopback too, is blocked."""
     attempts: list[str] = []
+    real_connect = socket.socket.connect
+    real_socketpair = socket.socketpair
+    pairing = threading.local()
 
     def _stub(where, target_of, exc):
         def blocked(*args, **kwargs):
-            attempts.append(f"{where} {target_of(*args, **kwargs)}")
+            attempts.append(redact_bot_token(f"{where} {target_of(*args, **kwargs)}"))
             raise exc(f"tests must not use the network: {where}")
         return blocked
+
+    blocked_connect = _stub("socket.connect", lambda self, address, *a, **k: address, OSError)
+
+    def connect(self, address, *args, **kwargs):
+        if getattr(pairing, "active", False):
+            return real_connect(self, address, *args, **kwargs)
+        return blocked_connect(self, address, *args, **kwargs)
+
+    def socketpair(*args, **kwargs):
+        pairing.active = True
+        try:
+            return real_socketpair(*args, **kwargs)
+        finally:
+            pairing.active = False
 
     monkeypatch.setattr(socket, "getaddrinfo",
                         _stub("socket.getaddrinfo", lambda host, *a, **k: host,
                               socket.gaierror))
-    monkeypatch.setattr(socket.socket, "connect",
-                        _stub("socket.connect", lambda self, address, *a, **k: address,
-                              OSError))
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket, "socketpair", socketpair)
     monkeypatch.setattr(urllib.request, "urlopen",
                         _stub("urllib.request.urlopen",
-                              lambda url, *a, **k: redact_bot_token(getattr(url, "full_url", url)),
+                              lambda url, *a, **k: getattr(url, "full_url", url),
                               urllib.error.URLError))
     monkeypatch.setattr(requests.Session, "request",
-                        _stub("requests",
-                              lambda self, method, url, *a, **k: f"{method} {redact_bot_token(url)}",
+                        _stub("requests", lambda self, method, url, *a, **k: f"{method} {url}",
                               requests.ConnectionError))
     return attempts
 
@@ -224,22 +257,138 @@ def no_real_network(monkeypatch):
 
 
 class Tripwire:
-    """Stand-in for a module attribute: the first attribute access IS the failure."""
+    """Stand-in for a module attribute whose first use IS the failure: reading an
+    attribute of it, calling it, using it as a path, turning it into a string,
+    entering it with `with`, iterating or indexing it raises AssertionError
+    naming what was reached and the hint, and records that error. Dunder
+    lookups raise AttributeError instead, so hasattr, getattr with a default,
+    inspect and copy see a plain object; repr() stays safe for pytest's reports."""
 
     def __init__(self, label: str, hint: str):
         self._label = label
         self._hint = hint
+        self._trips: list[AssertionError] = []
+
+    def _wire_fields(self) -> dict:
+        # Past __getattr__: copy.copy builds the new instance before it sets its
+        # state, and looking the missing fields up through __getattr__ would recurse.
+        return object.__getattribute__(self, "__dict__")
+
+    def _wire_trip(self, what: str):
+        fields = self._wire_fields()
+        error = AssertionError(f"test reached {fields.get('_label', 'a tripwire')}{what}"
+                               f" - {fields.get('_hint', '')}")
+        fields.setdefault("_trips", []).append(error)
+        raise error
 
     def __getattr__(self, name):
-        raise AssertionError(f"test reached {self._label}.{name} - {self._hint}")
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        self._wire_trip(f".{name}")
+
+    def __call__(self, *args, **kwargs):
+        self._wire_trip("()")
+
+    def __fspath__(self):
+        self._wire_trip(" (used as a path)")
+
+    def __str__(self):
+        self._wire_trip(" (turned into a string)")
+
+    def __enter__(self):
+        self._wire_trip(" (entered as a context)")
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def __iter__(self):
+        self._wire_trip(" (iterated)")
+
+    def __getitem__(self, key):
+        self._wire_trip(f"[{key!r}]")
+
+    def __repr__(self):
+        return f"<Tripwire {self._wire_fields().get('_label', '?')}>"
 
 
-def attribute_tripwire(monkeypatch, module, name: str, hint: str) -> Tripwire:
+def attribute_tripwire(monkeypatch, module, name: str, hint: str, *,
+                       request=None) -> Tripwire:
     """Swap `module.<name>` for a Tripwire for the duration of the test: the first
-    attribute access on it fails with `<module>.<name>.<attr>` and the hint (what
-    the test should have put there instead). A test that monkeypatches the
-    attribute itself afterwards wins - its monkeypatch runs later. Returns the
-    tripwire so a fixture can yield it."""
+    use of it fails with `<module>.<name>...` and the hint (what the test should
+    have put there instead). A test that monkeypatches the attribute itself
+    afterwards wins - its monkeypatch runs later. Returns the tripwire so a
+    fixture can yield it.
+
+    Production code that wraps the use in `except Exception` swallows the
+    AssertionError and the test can pass without a word. Given the fixture's
+    `request`, the teardown fails such a test (an ERROR at teardown): every
+    recorded error must have passed through the test module's own code - the
+    test failed on it or expected it with pytest.raises."""
     tripwire = Tripwire(f"{module.__name__}.{name}", hint)
     monkeypatch.setattr(module, name, tripwire)
+    if request is not None:
+        test_file = str(request.path)
+
+        def _no_swallowed_trips():
+            swallowed = _swallowed_trips(tripwire, test_file)
+            if swallowed:
+                pytest.fail("the code under test caught the tripwire and went on: "
+                            + "; ".join(swallowed), pytrace=False)
+        request.addfinalizer(_no_swallowed_trips)
     return tripwire
+
+
+def _swallowed_trips(tripwire: Tripwire, test_file: str) -> list[str]:
+    """The recorded errors of `tripwire` that never passed through a frame of
+    `test_file`: caught by the code under test, or raised in another thread."""
+    test_file = os.path.normcase(os.path.abspath(test_file))
+    swallowed = []
+    for error in tripwire._wire_fields().get("_trips", []):
+        tb = error.__traceback__
+        while tb is not None and \
+                os.path.normcase(os.path.abspath(tb.tb_frame.f_code.co_filename)) != test_file:
+            tb = tb.tb_next
+        if tb is None:
+            swallowed.append(str(error))
+    return swallowed
+
+
+# The callers whose os._exit is meant: pytest-timeout ends a hung run with
+# os._exit(1), and the plugins of pytest itself own their process.
+_EXIT_OWNERS = frozenset({"_pytest", "pytest_timeout", "xdist"})
+
+
+def _guard_hard_exit(real_exit: Callable[[int], None], calls: list[str]) -> Callable[[int], None]:
+    """An os._exit for the test process: a call records itself into `calls` and
+    trips (AssertionError in the calling thread) instead of ending the process.
+    A forked child and pytest's own machinery keep the real one - a child that
+    tripped would carry on as a second pytest run."""
+    tripwire = Tripwire("os._exit", "stub the code path that ends the process "
+                                    "(a self-restart, a fatal handler) in the test")
+    owner_pid = os.getpid()
+
+    def hard_exit(code):
+        caller = sys._getframe(1).f_globals.get("__name__", "")
+        if os.getpid() != owner_pid or caller.partition(".")[0] in _EXIT_OWNERS:
+            return real_exit(code)
+        calls.append(f"os._exit({code!r}) during "
+                     f"{os.environ.get('PYTEST_CURRENT_TEST', 'the session')} "
+                     f"(thread {threading.current_thread().name})")
+        tripwire()
+    return hard_exit
+
+
+@pytest.fixture(scope="session")
+def no_hard_exit():
+    """os._exit ends pytest on the spot: no summary, no report, and with code 0 a
+    CI step calls the unfinished run a success (a self-restart timer did exactly
+    that). For the whole session a call trips instead and is recorded; the
+    session teardown fails with the list, since a call from a background thread
+    reaches pytest only as a warning. A test that calls os._exit on purpose
+    clears the list this fixture yields."""
+    calls: list[str] = []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "_exit", _guard_hard_exit(os._exit, calls))
+        yield calls
+    if calls:
+        pytest.fail("the suite reached os._exit: " + "; ".join(calls), pytrace=False)

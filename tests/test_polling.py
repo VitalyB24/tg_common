@@ -124,6 +124,22 @@ def test_drain_backlog_failure_is_logged_not_raised(sleeps):
     assert sleeps == []
 
 
+def _raising_redact(e):
+    raise TypeError("expected string or bytes-like object")
+
+
+def test_drain_backlog_raising_redactor_still_returns(sleeps):
+    """The redactor runs inside the except block: if it raises, the failed drain
+    must still come back as ok=False, logged by the error's type name only."""
+    log = _Log()
+
+    def boom():
+        raise OSError("down /bot123:secret/getUpdates")
+
+    assert drain_backlog(boom, log=log, redact=_raising_redact) == (None, [], False)
+    assert log.records == [("warning", "startup drain failed: <OSError>")]
+
+
 def test_drain_backlog_retries_with_attempt_numbers(sleeps):
     log = _Log()
     seen = []
@@ -204,6 +220,22 @@ def test_run_long_poll_no_backoff_errors_just_repoll(sleeps):
     got, log = _run(fetch, no_backoff_errors=(TimeoutError,))
     assert [u["update_id"] for u in got] == [5]
     assert sleeps == [] and log.levels() == ["info"]
+
+
+def test_run_long_poll_raising_redactor_keeps_polling(sleeps):
+    """A redactor that raises must not turn a read timeout or a network error
+    into an exception that leaves the loop: the line falls back to the error's
+    type name (never its text, which may carry the token URL) and polling goes on."""
+    fetch = _scripted(TimeoutError("read"), OSError("down /bot123:secret/getUpdates"),
+                      OSError("again"), {"ok": True, "result": [{"update_id": 5}]})
+    got, log = _run(fetch, no_backoff_errors=(TimeoutError,), escalate_after=2,
+                    redact=_raising_redact)
+    assert [u["update_id"] for u in got] == [5]
+    assert log.records == [
+        ("info", "getUpdates read timeout, reconnecting: <TimeoutError>"),
+        ("warning", "getUpdates failed (1 in a row), backing off 3s: <OSError>"),
+        ("error", "getUpdates failed (2 in a row), backing off 6s: <OSError>"),
+    ]
 
 
 def test_run_long_poll_on_batch_veto_skips_dispatch_but_advances(sleeps):

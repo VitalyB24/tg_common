@@ -196,6 +196,22 @@ def test_trigger_self_restart_launcher_exception_returns_none(monkeypatch):
     assert log.records == [("error", "self-restart spawn exception: <r>")]
 
 
+def test_trigger_self_restart_raising_redactor_still_returns_none(monkeypatch):
+    import subprocess
+    from tg_common.self_restart import trigger_self_restart
+
+    def boom(cmd, **kw):
+        raise OSError("no powershell")
+
+    def raising_redact(e):
+        raise TypeError("expected string or bytes-like object")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    log = _Log()
+    assert trigger_self_restart(r"C:\x\r.ps1", 0, log=log, redact=raising_redact) is None
+    assert log.records == [("error", "self-restart spawn exception: <OSError>")]
+
+
 def test_trigger_self_restart_rejects_injection_before_spawn(monkeypatch):
     import subprocess
     from tg_common.self_restart import trigger_self_restart

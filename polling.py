@@ -51,6 +51,17 @@ def get_updates(session, token: str, *, params: dict, http_timeout: float,
     return r.json()
 
 
+def _describe(redact: Callable[[object], str], e: BaseException) -> str:
+    """``redact(e)`` for a log line. The helpers call it inside an ``except``
+    block, so a redactor that raises would replace the error being logged and
+    leave the caller's loop; such a line names only the error's type, never its
+    text (a transport error can carry the token URL)."""
+    try:
+        return redact(e)
+    except Exception:
+        return f"<{type(e).__name__}>"
+
+
 def drain_backlog(fetch: Callable[[], dict], *, log, redact: Callable[[object], str] = str,
                   attempts: int = 1, retry_sleep: float = 2.0):
     """Skip the updates that arrived while the bot was down, so a restart does
@@ -75,9 +86,9 @@ def drain_backlog(fetch: Callable[[], dict], *, log, redact: Callable[[object], 
             return offset, updates, True
         except Exception as e:
             if attempts > 1:
-                log.warning("startup drain attempt %d/%d failed: %s", attempt, attempts, redact(e))
+                log.warning("startup drain attempt %d/%d failed: %s", attempt, attempts, _describe(redact, e))
             else:
-                log.warning("startup drain failed: %s", redact(e))
+                log.warning("startup drain failed: %s", _describe(redact, e))
             if attempt < attempts:
                 time.sleep(retry_sleep)
     return None, [], False
@@ -116,17 +127,17 @@ def run_long_poll(fetch: Callable[[object], dict], dispatch: Callable[[dict], No
             raise
         except no_backoff_errors as e:
             consec_errors = 0
-            log.info("getUpdates read timeout, reconnecting: %s", redact(e))
+            log.info("getUpdates read timeout, reconnecting: %s", _describe(redact, e))
             continue
         except network_errors as e:
             consec_errors += 1
             delay = backoff_delay(consec_errors, base=backoff_base, cap=backoff_cap)
             if escalate_after and consec_errors >= escalate_after:
                 log.error("getUpdates failed (%d in a row), backing off %ds: %s",
-                          consec_errors, delay, redact(e))
+                          consec_errors, delay, _describe(redact, e))
             else:
                 log.warning("getUpdates failed (%d in a row), backing off %ds: %s",
-                            consec_errors, delay, redact(e))
+                            consec_errors, delay, _describe(redact, e))
             time.sleep(delay)
             continue
         except Exception:

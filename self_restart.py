@@ -147,7 +147,13 @@ def trigger_self_restart(ps1_path, notify_chat_id, *, log, redact=str,
                              timeout=timeout, capture_output=True,
                              encoding="oem" if os.name == "nt" else "utf-8", errors="replace")
     except Exception as e:
-        log.error("self-restart spawn exception: %s", redact(e), exc_info=True)
+        try:
+            shown = redact(e)
+        except Exception:
+            # A raising redactor must not replace the launcher error; the type
+            # name alone carries no secret.
+            shown = f"<{type(e).__name__}>"
+        log.error("self-restart spawn exception: %s", shown, exc_info=True)
         return None
     rc = getattr(res, "returncode", None)
     if rc is None:

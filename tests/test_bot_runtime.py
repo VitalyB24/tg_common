@@ -1,5 +1,5 @@
 """Tests for tg_common.bot_runtime: crash logging hooks, the HTTP session
-factory, environment loading and the rotating log setup."""
+factory, environment loading, the rotating log setup and the bot's username."""
 import logging
 import os
 import sys
@@ -11,7 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from tg_common import bot_runtime
 from tg_common.bot_runtime import (install_crash_logging, load_bot_env, make_session,
-                                   parse_chat_ids, setup_logging, temp_log_path)
+                                   parse_chat_ids, resolve_bot_username, setup_logging,
+                                   temp_log_path)
 
 
 class _Log:
@@ -23,6 +24,12 @@ class _Log:
 
     def debug(self, msg, *a, **k):
         self.records.append(("debug", msg, None))
+
+    def info(self, msg, *a, **k):
+        self.records.append(("info", msg % a if a else msg, None))
+
+    def warning(self, msg, *a, **k):
+        self.records.append(("warning", msg % a if a else msg, None))
 
 
 # ---- environment ----------------------------------------------------------
@@ -192,3 +199,42 @@ def test_setup_logging_pytest_stem_moves_file_to_tempdir(tmp_path, _root_handler
 def test_temp_log_path_is_per_process():
     p = temp_log_path("stem")
     assert p.name == f"stem-tests-{os.getpid()}.log"
+
+
+# ---- the bot's username -----------------------------------------------------
+
+def _tg_returning(reply):
+    def tg(method, **kw):
+        assert method == "getMe" and not kw
+        return reply
+    return tg
+
+
+def test_resolve_bot_username_takes_get_me_and_logs_it():
+    log = _Log()
+    tg = _tg_returning({"ok": True, "result": {"id": 1, "username": " sample_bot "}})
+    assert resolve_bot_username(tg, log, fallback="env_name") == "sample_bot"
+    assert log.records == [("info", "bot username: @sample_bot", None)]
+
+
+def test_resolve_bot_username_falls_back_when_get_me_has_no_username():
+    log = _Log()
+    assert resolve_bot_username(_tg_returning({"ok": True, "result": {}}), log, fallback="fb") == "fb"
+    assert resolve_bot_username(_tg_returning({"ok": False, "error_code": 401}), log) == ""
+    assert resolve_bot_username(_tg_returning(None), log, fallback="fb") == "fb"
+    line = "getMe returned no username, using fallback BOT_USERNAME=%r"
+    assert log.records == [("warning", line % "fb", None), ("warning", line % "", None),
+                           ("warning", line % "fb", None)]
+
+
+def test_resolve_bot_username_falls_back_on_an_error_logged_through_redact():
+    def tg(method, **kw):
+        raise OSError("down https://api.telegram.org/bot1:SECRET/getMe")
+
+    log = _Log()
+    assert resolve_bot_username(tg, log, fallback="fb", redact=lambda e: "<redacted>") == "fb"
+    assert log.records == [("warning", "getMe failed (<redacted>), using fallback BOT_USERNAME='fb'", None)]
+    log = _Log()
+    assert resolve_bot_username(tg, log) == ""          # redact=str by default
+    assert log.records == [("warning", "getMe failed (down https://api.telegram.org/bot1:SECRET/getMe), "
+                                       "using fallback BOT_USERNAME=''", None)]

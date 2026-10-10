@@ -22,7 +22,6 @@ import threading
 import types
 
 import pytest
-import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -32,6 +31,7 @@ from tg_common.bot_runtime import install_crash_logging, setup_logging  # noqa: 
 from tg_common.jsonstore import load_json  # noqa: E402
 from tg_common.polling import backoff_delay, run_long_poll  # noqa: E402
 from tg_common.self_restart import consume_restart_marker, write_restart_marker  # noqa: E402
+from tg_common.testing import FAKE_TOKEN, FakeResponse, FakeSession  # noqa: E402
 from tg_common.tg_admin import AdminMenu  # noqa: E402
 from tg_common.tg_auth import AUTH_BLOCK_SECONDS, TgAuth  # noqa: E402
 from tg_common.tg_client import TgClient  # noqa: E402
@@ -100,44 +100,28 @@ def _buttons(kb):
     return [b for row in (kb or {}).get("inline_keyboard", []) for b in row]
 
 
-# ---- TgClient doubles (transport level, like tests/test_tg_client.py) -------
+# ---- TgClient doubles (the shared FakeSession / FakeResponse at the transport level) ---
 
-class _Resp:
-    def __init__(self, status=200, payload=None, text=""):
-        self.status_code = status
-        self._payload = {"ok": True, "result": {}} if payload is None else payload
-        self._text = text
+class _RespWithRaisingText(FakeResponse):
+    """A reply whose ``text`` raises when read (a body that cannot be decoded);
+    FakeResponse keeps ``text`` a plain attribute, so this one stays local."""
+    def __init__(self, status, payload, error):
+        super().__init__(status, payload)
+        self._error = error
 
     @property
     def text(self):
-        if isinstance(self._text, Exception):
-            raise self._text
-        return self._text
+        raise self._error
 
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise requests.HTTPError(response=self)
-
-    def json(self):
-        return self._payload
-
-
-class _Session:
-    def __init__(self, *responses):
-        self._responses, self.calls = list(responses), []
-
-    def post(self, url, json=None, timeout=None):
-        self.calls.append({"url": url, "json": json, "timeout": timeout})
-        r = self._responses.pop(0)
-        if isinstance(r, Exception):
-            raise r
-        return r
+    @text.setter
+    def text(self, value):          # FakeResponse.__init__ assigns the attribute
+        pass
 
 
 def _client(*responses):
     bot = types.SimpleNamespace()
-    bot.TG_TOKEN = "123456789:ZZEaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"   # the suite's dummy token
-    bot._SESSION = _Session(*responses)
+    bot.TG_TOKEN = FAKE_TOKEN
+    bot._SESSION = FakeSession(*responses)
     bot._truncate = lambda t: t
     bot._redact = lambda s: str(s)
     bot.log = _Log()
@@ -424,17 +408,17 @@ def test_truncate_limit_below_the_suffix_is_a_hard_cut():
 # ============================================================================
 
 def test_resolve_chat_name_includes_the_last_name():
-    _bot, client = _client(_Resp(payload={"ok": True, "result": {
+    _bot, client = _client(FakeResponse(payload={"ok": True, "result": {
         "first_name": "Ann", "last_name": "Lee", "username": "ann"}}))
     assert client.resolve_chat_name(5) == "Ann Lee @ann"
 
 
 def test_edit_message_survives_a_response_whose_text_raises():
-    bot, client = _client(_Resp(status=400, payload={"ok": False}, text=RuntimeError("no text")))
+    bot, client = _client(_RespWithRaisingText(400, {"ok": False}, RuntimeError("no text")))
     assert client.edit_message(1, 2, "t") is None
     assert bot.log.records[-1][0] == "warning"
     assert "editMessageText HTTPError" in bot.log.records[-1][1]
-    assert len(bot._SESSION.calls) == 1                     # no fallback send for an unknown 400
+    assert len(bot._SESSION.posts) == 1                     # no fallback send for an unknown 400
 
 
 # ============================================================================

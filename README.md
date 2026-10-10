@@ -17,7 +17,7 @@ scripts for Windows Scheduled Tasks are described in
 
 | Module | Purpose |
 |---|---|
-| `bot_runtime` | What `bot.py` needs before the first update: crash logging for a console-less service, the keep-alive Bot-API session, environment loading (`<PREFIX>_TG_TOKEN` / `_CHAT_ID` / `_AUTH_CODE`), the rotating log file with the redacting formatter |
+| `bot_runtime` | What `bot.py` needs before the first update: crash logging for a console-less service, the keep-alive Bot-API session, environment loading (`<PREFIX>_TG_TOKEN` / `_CHAT_ID` / `_AUTH_CODE`), the rotating log file with the redacting formatter, the bot's own username from `getMe` with a fallback (`resolve_bot_username`) |
 | `polling` | The getUpdates loop: offset and backoff helpers, the startup drain, `run_long_poll` with exponential backoff, the `409` floor and per-update isolation; how a poll is fetched and dispatched is passed in |
 | `dispatch` | Per-chat serialization: a lock per chat registered only for authorized chats, and the serialized dispatch of one private-chat update |
 | `scheduler` | The two idioms around periodic work: `run_ticker`, a named daemon thread that calls, logs a failure and pauses on a stop event; `Throttle`, "at most once per interval" as a stamp under a lock. What a tick does stays with the bot |
@@ -28,7 +28,7 @@ scripts for Windows Scheduled Tasks are described in
 
 | Module | Purpose |
 |---|---|
-| `tg_client` | HTTP transport for the Bot API: the `tg()` POST with transient retries (fixed or exponential backoff), an optional wait-and-retry on a 429, a per-call timeout and attempt budget, a non-raising mode for callers that judge replies by `ok`; send / edit with a send fallback / answer-callback / getChat on top |
+| `tg_client` | HTTP transport for the Bot API: the `tg()` POST with transient retries (fixed or exponential backoff), an optional wait-and-retry on a 429, a per-call timeout and attempt budget, a non-raising mode for callers that judge replies by `ok`; on top: send, edit with a send fallback when the target is gone (`message to edit not found`, `message can't be edited`, `MESSAGE_ID_INVALID`), answer-callback, the best-effort chat action (`send_chat_action`), and getChat as a display name (`resolve_chat_name`: first name, last name, @username, the `title` of a group) |
 | `tg_files` | Multipart uploads (`sendDocument`, `sendPhoto`, …) with caption limits and transient retries, downloads via `getFile`, the `retry_after` of a 429 |
 | `tg_auth` | 3-way authorization: ENV whitelist + one-time `/auth <code>` with persisted grants; `/whoami`, `/revoke`; anti-brute-force backoff |
 | `tg_admin` | The owner's inline `adm:*` menu: who's connected, revoke a guest, restart, optional update hooks |
@@ -40,7 +40,7 @@ scripts for Windows Scheduled Tasks are described in
 |---|---|
 | `tg_paging` | Page math for inline lists (plain and favourites-first) and the navigation row in the shapes the bots draw (wrap-around, edge buttons, arrows, chevrons, custom labels); the callback format stays the caller's |
 | `kb_refresh` | Re-docking the bottom reply keyboard on start: a fingerprint per chat in a JSON file, a push only to the chats whose keyboard changed; the deploy scripts reset the owners' entries |
-| `tg_util` | Small shared helpers: tag-aware truncation, atomic JSON writes, HTML escaping with a `None` policy, the ▰▱ fill bar, the ━ separator, the emoji-prefix strip for reply-keyboard labels, Russian plurals, `DD.MM.YYYY` dates and the Russian weekday / month tables |
+| `tg_util` | Small shared helpers: tag-aware truncation; the long-message splitter `split_for_tg` (cuts at a section separator, a paragraph, a line or a space, else tag-safely at the limit; every chunk is valid HTML on its own) and `send_long`, which sends the chunks with the keyboard on the last one; `tag_safe_flush_split`, the tag-safe boundary of a streamed buffer; `sent_msg_id`, the message id out of a sendMessage reply that may be `{"ok": false}`; atomic JSON writes, HTML escaping with a `None` policy, the ▰▱ fill bar, the ━ separator, the emoji-prefix strip for reply-keyboard labels, Russian plurals, `DD.MM.YYYY` dates and the Russian weekday / month tables |
 | `tg_chart` | PNG bar charts for chat delivery (matplotlib, lazily imported) |
 
 ### Persistence
@@ -54,7 +54,13 @@ scripts for Windows Scheduled Tasks are described in
 
 | Module | Purpose |
 |---|---|
-| `testing` | What the bots' test suites share: the fake transport that records outgoing calls, the auth store pointed at a temp file, thread-pool doubles, accessors over the recorded calls, the network guard (no test leaves the process, the in-process socketpair asyncio needs aside; the report masks bot tokens the way the logs do), the attribute tripwire (a swapped-in object whose first use - attribute, call, path, string, `with`, iteration - fails with a hint, even when the code under test swallows the error) and the hard-exit guard (`os._exit` fails the run instead of ending it silently) |
+| `testing` | What the bots' test suites share: the fake transport that records outgoing calls, the fake HTTP session and reply for the transport tests (`FakeSession` / `FakeResponse` / `install_fake_session`), the update builders `cb_update` / `msg_update`, the auth store pointed at a temp file, thread-pool doubles, accessors over the recorded calls, the network guard (no test leaves the process, the in-process socketpair asyncio needs aside; the report masks bot tokens the way the logs do), the attribute tripwire (a swapped-in object whose first use - attribute, call, path, string, `with`, iteration - fails with a hint, even when the code under test swallows the error), the hard-exit guard (`os._exit` fails the run instead of ending it silently) and the guard-probe runner with its report check (`run_guard_probe` / `assert_guard_report`: a child pytest proves the guards' teardown verdicts from outside) |
+
+### Tools
+
+| Module | Purpose |
+|---|---|
+| `tools/check_proxy_discipline` | The static check behind every bot's `tools/check_proxy_discipline.py`: in a module split out of `bot.py`, a function that reaches for a bare global (neither local, nor bound at the module's top level, nor a builtin - a missed call-time `import bot` / proxy prefix, or a write-only `global X`) is a violation. Two layouts share the analysis: `flat` (the top-level modules of a bot, star-import modules skipped with a note) and `package` (the controller modules of a package, by pattern or by the `_bot_proxy` marker). Also a CLI: `python -m tg_common.tools.check_proxy_discipline --root DIR [--layout package --package NAME --pattern GLOB]` |
 
 ## How the bots consume it
 
@@ -75,6 +81,53 @@ no packaging, no submodules. A bot module that `bot.py` imports before its own
 shim line (a render or views module) reaches the package the same way: it
 imports any shim first (`import tg_auth  # noqa: F401`), which puts the folder
 on `sys.path` before the first `from tg_common... import`.
+
+### The checker forwarder
+
+A bot does not copy the proxy-discipline checker: its
+`tools/check_proxy_discipline.py` is a forwarder that finds `tg_common`
+(already importable, or a sibling of the bot folder or of the current
+directory) and calls `run` with the bot's layout. CI keeps calling the bot's
+own file, and a fix to the checker lands here once:
+
+```python
+"""Forwarder: the checker lives in tg_common/tools (single source of truth)."""
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _find_tg_common() -> bool:
+    try:
+        import tg_common  # noqa: F401  (PYTHONPATH / already importable)
+        return True
+    except ImportError:
+        pass
+    for start in (REPO_ROOT, Path(os.getcwd()).resolve()):
+        for cand in (start, *start.parents):
+            if (cand / "tg_common" / "__init__.py").is_file():
+                sys.path.insert(0, str(cand))
+                return True
+    return False
+
+
+if not _find_tg_common():
+    print("check_proxy_discipline: tg_common not found (sibling folder or PYTHONPATH)")
+    sys.exit(2)
+
+from tg_common.tools.check_proxy_discipline import flat_modules, run  # noqa: E402
+
+sys.exit(run(REPO_ROOT, flat_modules(REPO_ROOT), layout="flat",
+             hint="missing call-time 'import bot' / bot. prefix?"))
+```
+
+A bot with a package layout ends with `package_modules(REPO_ROOT, "<package>",
+PATTERNS)` (its own pattern list), `layout="package"` and
+`hint="missing bot./tasks. proxy prefix?"` instead. A test that copies the
+bot's `tools/` into a sandbox runs the forwarder with `PYTHONPATH` set to the
+folder holding `tg_common`, since the walk-up from the sandbox finds nothing.
 
 ## Rules for consumers
 

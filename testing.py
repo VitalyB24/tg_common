@@ -19,6 +19,25 @@ the folder holding tg_common on sys.path:
         monkeypatch.setattr(bot, "TURN_POOL", pool)
         return bot, sent, pool
 
+One level down, at the HTTP edge, the transport characterizations share the
+session double: `FakeSession` records every `post` / `get` and answers from a
+queue of `FakeResponse` replies (or raises the queued exception), and
+`install_fake_session` puts it in place of `bot._SESSION` with the dummy
+token `FAKE_TOKEN`:
+
+    @pytest.fixture
+    def sess(monkeypatch):
+        return install_fake_session(monkeypatch, bot)
+
+    def test_tg_posts_json(sess):
+        sess.queue.append(FakeResponse(200, {"ok": True, "result": {"message_id": 7}}))
+        bot.tg("sendMessage", chat_id=5, text="hi")
+        assert sess.posts[0]["json"] == {"chat_id": 5, "text": "hi"}
+
+The update builders `cb_update` / `msg_update` give the callback_query and
+message dicts the handler tests feed in (the bare object, or the whole update
+with `wrap=True`).
+
 Three suite-wide guards live here as well: `no_real_network`, a fixture that
 blocks every way out of the process and fails the test that tried (naming the
 target, bot tokens redacted); `attribute_tripwire`, which swaps a module
@@ -52,16 +71,22 @@ the whole suite:
 
 A blocked call surfaces as the real offline error; a test that let one through
 is reported as an ERROR at teardown ("test attempted real network I/O: ...").
+The guards' verdicts come at teardown, so a suite proves them from outside:
+`run_guard_probe` runs a probe file (tests that break the rules on purpose)
+under a child pytest and `assert_guard_report` checks its report for the
+network and hard-exit verdicts.
 """
 from __future__ import annotations
 
 import os
 import socket
+import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
+from pathlib import Path
 
 import pytest
 import requests
@@ -69,6 +94,10 @@ import requests
 from tg_common.log_redact import make_redactor
 
 _DEFAULT_DYNAMIC = frozenset({555})
+
+# A token-shaped dummy (the Bot-API URL form needs one): what the transport
+# characterizations put into bot.TG_TOKEN.
+FAKE_TOKEN = "123456789:ZZEaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 
 def fake_tg(sent: list, *, message_id: int = 999, ok: bool = True) -> Callable[..., dict]:
@@ -91,6 +120,82 @@ def install_fake_tg(monkeypatch, bot_mod, *, attr: str = "tg", message_id: int =
     sent: list = []
     monkeypatch.setattr(bot_mod, attr, fake_tg(sent, message_id=message_id, ok=ok))
     return sent
+
+
+class FakeResponse:
+    """A reply as `requests` shapes it, for a FakeSession queue: the status,
+    `json()` (the `payload` - a successful sendMessage by default - raised
+    when it is an exception; `json_error` raises the ValueError a non-JSON
+    body gives), `text` / `content` for the callers that read an error body,
+    `raise_for_status` with the HTTPError of a 4xx / 5xx carrying the reply,
+    and the context-manager protocol of a streamed download."""
+
+    def __init__(self, status: int = 200, payload=None, text: str = "", *,
+                 content: bytes | None = None, json_error: bool = False):
+        self.status_code = status
+        self._payload = {"ok": True, "result": {"message_id": 1}} if payload is None else payload
+        self._json_error = json_error
+        self.text = text
+        self.content = text.encode("utf-8") if content is None else content
+        self.headers: dict = {}
+        self.encoding = "utf-8"
+
+    def json(self):
+        if self._json_error:
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}", response=self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class FakeSession:
+    """A `requests.Session` double for the bot's `_SESSION`: records every
+    `post` / `get` as `{"url": url, **kwargs}` into `posts` / `gets` and
+    answers from `queue` in order - a FakeResponse is returned, an exception
+    instance is raised, an empty queue fails the test naming the call (the
+    bot token in the URL masked). Queue more replies with `queue.append` /
+    `queue.extend`."""
+
+    def __init__(self, *responses):
+        self.queue: list = list(responses)
+        self.posts: list[dict] = []
+        self.gets: list[dict] = []
+
+    def _answer(self, method: str, url: str):
+        if not self.queue:
+            raise AssertionError(f"FakeSession: no queued response for {method} "
+                                 f"{redact_bot_token(url)}")
+        r = self.queue.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    def post(self, url, **kw):
+        self.posts.append({"url": url, **kw})
+        return self._answer("POST", url)
+
+    def get(self, url, **kw):
+        self.gets.append({"url": url, **kw})
+        return self._answer("GET", url)
+
+
+def install_fake_session(monkeypatch, bot_mod, *responses, token: str = FAKE_TOKEN) -> FakeSession:
+    """Put a FakeSession with `responses` queued in place of `bot_mod._SESSION`
+    and the dummy `token` in place of `bot_mod.TG_TOKEN`; returns the session."""
+    s = FakeSession(*responses)
+    monkeypatch.setattr(bot_mod, "_SESSION", s)
+    monkeypatch.setattr(bot_mod, "TG_TOKEN", token)
+    return s
 
 
 def isolate_auth(monkeypatch, auth, tmp_path, *, dynamic: Iterable[int] = _DEFAULT_DYNAMIC,
@@ -179,6 +284,37 @@ def acks(sent: list) -> list[dict]:
 def submitted(pool: DummyPool) -> list[str]:
     """The names of the functions submitted to a DummyPool, in order."""
     return [name for name, _, _ in pool.submits]
+
+
+# ---------------------------------------------------------------- update builders
+
+def cb_update(chat_id, data, msg_id=8, *, cb_id="acb", chat_type="private", first_name="T",
+              with_from=True, from_extra=None, chat_extra=None, wrap=False) -> dict:
+    """A callback_query as the handler tests feed it: `{"id", "from", "message",
+    "data"}` for a tap on an inline button in chat `chat_id`. `from_extra` /
+    `chat_extra` add fields to the `from` / `chat` objects (a username, a
+    language code, a group title); `with_from=False` leaves `from` out;
+    `wrap=True` returns the whole update (`{"callback_query": ...}`)."""
+    cb: dict = {"id": cb_id}
+    if with_from:
+        cb["from"] = {"id": chat_id, "first_name": first_name, **(from_extra or {})}
+    cb["message"] = {"message_id": msg_id,
+                     "chat": {"id": chat_id, "type": chat_type, **(chat_extra or {})}}
+    cb["data"] = data
+    return {"callback_query": cb} if wrap else cb
+
+
+def msg_update(chat_id, text, msg_id=1, *, chat_type="private", first_name="T",
+               with_from=True, from_extra=None, chat_extra=None, wrap=False) -> dict:
+    """A message as the handler tests feed it: `{"message_id", "chat", "from",
+    "text"}` for `text` typed in chat `chat_id`. The keyword options are those
+    of `cb_update`; `wrap=True` returns the whole update (`{"message": ...}`)."""
+    msg: dict = {"message_id": msg_id,
+                 "chat": {"id": chat_id, "type": chat_type, **(chat_extra or {})}}
+    if with_from:
+        msg["from"] = {"id": chat_id, "first_name": first_name, **(from_extra or {})}
+    msg["text"] = text
+    return {"message": msg} if wrap else msg
 
 
 # ----------------------------------------------------------------- suite guards
@@ -392,3 +528,38 @@ def no_hard_exit():
         yield calls
     if calls:
         pytest.fail("the suite reached os._exit: " + "; ".join(calls), pytrace=False)
+
+
+# ---------------------------------------------------------------- guard probes
+
+def run_guard_probe(probe: Path, *, cwd: Path, basetemp: Path,
+                    timeout: int = 300) -> tuple[int, str]:
+    """Run `probe` - a test file whose tests break the suite's rules on purpose
+    (a network attempt, an os._exit from a thread) - under a child pytest from
+    `cwd` (the bot folder, so its conftest applies) with `basetemp` as the
+    child's temp root, and return `(exit code, stdout + stderr)`. The report
+    carries the teardown verdicts a test cannot observe from inside."""
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    p = subprocess.run(
+        [sys.executable, "-m", "pytest", str(probe), "-q", "-p", "no:cacheprovider",
+         "--tb=line", "-rfE", f"--basetemp={basetemp}"],
+        cwd=str(cwd), env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=timeout)
+    return p.returncode, p.stdout + p.stderr
+
+
+def assert_guard_report(out: str, *, network: bool = True, hard_exit: bool = True,
+                        probe: str = "tests/suite_guard_probe.py") -> None:
+    """Check a probe report for the two standard verdicts: with `network`, the
+    probe's `test_leaves_a_network_attempt` is an ERROR at teardown naming
+    the target `https://example.invalid/suite-guard-probe`; with `hard_exit`,
+    the run reports the os._exit(0) of `test_ends_the_process_from_a_thread`
+    (`probe` is the test file's node id in the report). Fails with the whole
+    report as the message."""
+    if network:
+        assert "ERROR at teardown of test_leaves_a_network_attempt" in out, out
+        assert ("test attempted real network I/O: requests get "
+                "https://example.invalid/suite-guard-probe") in out, out
+    if hard_exit:
+        assert (f"the suite reached os._exit: os._exit(0) during "
+                f"{probe}::test_ends_the_process_from_a_thread") in out, out

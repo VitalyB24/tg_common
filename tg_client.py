@@ -2,8 +2,10 @@
 
 Several bots carry a byte-identical Bot-API call layer: a JSON ``tg()`` POST with
 a 2-attempt transient-retry policy, a thin ``send_message``, an ``edit_message``
-with a not-modified→None / not-found→send fallback, ``answer_callback`` and
-``resolve_chat_name``. ``TgClient`` is that layer, extracted once.
+with a not-modified→None / not-found→send fallback, ``answer_callback``, the
+best-effort ``send_chat_action`` and ``resolve_chat_name`` (the first name,
+last name and @username of a user, the title of a group). ``TgClient`` is that
+layer, extracted once.
 
 What is shared is the MECHANISM — the POST, the HTTP timeout, the transient
 retries, the wait on a 429, the non-JSON body — and every consumer sets it
@@ -24,18 +26,21 @@ policy above:
 The POLICY stays in the consumer's thin wrappers: message splitting, a
 parse_mode-strip retry, a "never raises" dict contract, an edit that must NOT
 fall back to a fresh send because it edits a live bubble. A consumer may adopt
-the client partially — tg/send/answer from here, its own edit/resolve where
-MESSAGE_ID_INVALID, a per-call timeout in the fallback, a not-ok body deciding
-the fallback (no exceptions on this path) or group-title handling needs
-custom logic. A consumer keeps its own transport only for a contract the
-knobs do not cover: a high-volume broadcaster whose resilience lives in send
-(429 flood control plus a parse_mode strip, None on failure) over the standard
-library's HTTP client, with tests pinning that contract.
+the client partially — tg/send/answer from here, its own edit where a per-call
+timeout in the fallback or a not-ok body deciding the fallback (no exceptions
+on this path) needs custom logic; the edit here already treats a gone target
+in every spelling Telegram uses (``message to edit not found``, ``message
+can't be edited``, ``MESSAGE_ID_INVALID``). A consumer keeps its own transport
+only for a contract the knobs do not cover: a high-volume broadcaster whose
+resilience lives in send (429 flood control plus a parse_mode strip, None on
+failure) over the standard library's HTTP client, with tests pinning that
+contract.
 
 MONKEYPATCH CONTRACT (load-bearing): the per-bot test suites patch ``bot._SESSION``
 / ``bot.tg`` / ``bot.send_message`` and expect every cross-call to honour the
 patch. So a TgClient is bound to the bot MODULE via ``bot_ref()`` and resolves
-``bot.TG_TOKEN`` / ``_SESSION`` / ``_truncate`` / ``log`` AND the cross-call entry
+``bot.TG_TOKEN`` / ``_SESSION`` / ``_truncate`` / ``log`` / ``_redact`` (given the
+exception as a string, so a bot whose scrubber takes text only works) AND the cross-call entry
 points ``bot.tg`` / ``bot.send_message`` at CALL time — never caching them. The
 bot keeps thin module-level ``tg`` / ``send_message`` / … that delegate here, so
 ``bot.X`` resolves unchanged and stays patchable. (``send_message`` dispatches
@@ -268,14 +273,15 @@ class TgClient:
             if "message is not modified" in body:
                 return None
             if ("message to edit not found" in body
-                    or "message can't be edited" in body):
+                    or "message can't be edited" in body
+                    or "MESSAGE_ID_INVALID" in body):
                 try:
                     return b.send_message(chat_id, text, reply_markup=reply_markup, **knobs)
                 except Exception:
                     b.log.exception("edit fallback send failed")
                     return None
             b.log.warning("editMessageText HTTPError: %s body=%s",
-                          b._redact(e), body[:300])
+                          b._redact(str(e)), body[:300])
             return None
         except Exception:
             b.log.exception("editMessageText unexpected error")
@@ -286,9 +292,22 @@ class TgClient:
         try:
             b.tg("answerCallbackQuery", callback_query_id=cb_id, text=text)
         except Exception as e:
-            b.log.warning("answerCallbackQuery failed: %s", b._redact(e))
+            b.log.warning("answerCallbackQuery failed: %s", b._redact(str(e)))
+
+    def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
+        """sendChatAction, best-effort: the "typing…" / "uploading…" hint is
+        cosmetic, so a failure is logged at debug (with the traceback) and
+        never raised into the handler."""
+        b = self._bot_ref()
+        try:
+            b.tg("sendChatAction", chat_id=chat_id, action=action)
+        except Exception:
+            b.log.debug("sendChatAction failed", exc_info=True)
 
     def resolve_chat_name(self, cid: int) -> str:
+        """getChat → a display name: first name, last name and @username of a
+        user, the title of a group or channel (a private chat has none);
+        empty on a not-ok reply or a transport error (logged at debug)."""
         b = self._bot_ref()
         try:
             r = b.tg("getChat", chat_id=cid)
@@ -301,7 +320,9 @@ class TgClient:
                     parts.append(c["last_name"])
                 if c.get("username"):
                     parts.append(f"@{c['username']}")
+                if c.get("title"):
+                    parts.append(c["title"])
                 return " ".join(parts).strip()
         except Exception as e:
-            b.log.debug("resolve_chat_name(%s) failed: %s", cid, b._redact(e))
+            b.log.debug("resolve_chat_name(%s) failed: %s", cid, b._redact(str(e)))
         return ""

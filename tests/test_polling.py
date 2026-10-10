@@ -4,10 +4,12 @@ import os
 import sys
 
 import pytest
+import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from tg_common import polling
+from tg_common.testing import FakeResponse, FakeSession
 from tg_common.polling import (backoff_delay, drain_backlog, get_updates, next_offset,
                                run_long_poll)
 
@@ -60,42 +62,19 @@ def test_backoff_delay_ladder_and_cap():
     assert [backoff_delay(n, base=5, cap=60) for n in (1, 2, 3, 4, 5)] == [5, 10, 20, 40, 60]
 
 
-class _Resp:
-    def __init__(self, payload, status=200):
-        self._payload = payload
-        self.status_code = status
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise OSError(f"http {self.status_code}")
-
-    def json(self):
-        return self._payload
-
-
-class _Session:
-    def __init__(self, resp):
-        self.resp = resp
-        self.calls = []
-
-    def get(self, url, params=None, timeout=None):
-        self.calls.append((url, params, timeout))
-        return self.resp
-
-
 def test_get_updates_drops_none_params_and_returns_json():
-    s = _Session(_Resp({"ok": True, "result": []}))
+    s = FakeSession(FakeResponse(payload={"ok": True, "result": []}))
     out = get_updates(s, "123456789:ZZEtoken", params={"timeout": 30, "offset": None}, http_timeout=40)
     assert out == {"ok": True, "result": []}
-    url, params, timeout = s.calls[0]
-    assert url.endswith("/bot123456789:ZZEtoken/getUpdates")
-    assert params == {"timeout": 30}
-    assert timeout == 40
+    (g,) = s.gets
+    assert g["url"].endswith("/bot123456789:ZZEtoken/getUpdates")
+    assert g["params"] == {"timeout": 30}
+    assert g["timeout"] == 40
 
 
 def test_get_updates_check_status_raises_on_http_error():
-    s = _Session(_Resp({"ok": False}, status=502))
-    with pytest.raises(OSError):
+    s = FakeSession(FakeResponse(502, {"ok": False}), FakeResponse(502, {"ok": False}))
+    with pytest.raises(requests.HTTPError):
         get_updates(s, "t", params={}, http_timeout=1, check_status=True)
     assert get_updates(s, "t", params={}, http_timeout=1) == {"ok": False}
 

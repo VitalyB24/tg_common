@@ -1,7 +1,8 @@
 """Process-level plumbing a bot's ``bot.py`` needs before it can serve a single
 update: crash logging for a console-less service, the keep-alive HTTP session
-for the Bot API, the environment variables every bot reads the same way, and
-the rotating log file with token redaction.
+for the Bot API, the environment variables every bot reads the same way, the
+rotating log file with token redaction, and the bot's own username from
+``getMe`` for the texts that name it.
 
 Every helper here is a behaviour-preserving extraction of a block that each
 consumer used to carry inline (and that had already started to drift). The
@@ -167,3 +168,24 @@ def setup_logging(path, *, make_formatter: Callable[[], logging.Formatter],
             if h is not handler:
                 h.setFormatter(make_formatter())
     return handler
+
+
+def resolve_bot_username(tg, log, *, fallback: str = "", redact=str) -> str:
+    """The bot's own username for the texts that name it: from ``getMe``
+    through the bot's ``tg``, else ``fallback`` (an environment value, or
+    empty when neither is available). Logs which source won, so a start
+    without network is visible in the log; a failed call is logged through
+    ``redact`` (the bot's token scrubber) and answers the fallback."""
+    try:
+        me = tg("getMe") or {}
+        result = (me.get("result") or {}) if me.get("ok") else {}
+        username = (result.get("username") or "").strip()
+    except Exception as e:
+        log.warning("getMe failed (%s), using fallback BOT_USERNAME=%r",
+                    redact(e), fallback)
+        return fallback
+    if username:
+        log.info("bot username: @%s", username)
+        return username
+    log.warning("getMe returned no username, using fallback BOT_USERNAME=%r", fallback)
+    return fallback

@@ -8,6 +8,14 @@ byte before). Import in bot.py, e.g.:
 
 `truncate` takes an explicit `limit` so each bot keeps its own TG_MSG_LIMIT.
 
+The long-message path lives here too: `split_for_tg` cuts a text into chunks
+within the limit at the best boundary (a section separator, a paragraph, a
+line, a space, else a tag-safe hard cut) and keeps every chunk valid HTML on
+its own, `send_long` sends the chunks with the keyboard on the last one,
+`tag_safe_flush_split` is the tag-safe boundary of a streamed buffer, and
+`sent_msg_id` reads the message_id out of a sendMessage reply that may be
+`{"ok": false}`.
+
 Also here: the small text helpers the bots kept re-typing - the ━ separator,
 HTML escaping with a None policy, the ▰▱ fill bar, the emoji-prefix strip for
 reply-keyboard labels, Russian plurals, DD.MM.YYYY dates and the Russian
@@ -142,6 +150,22 @@ def callback_message_or_ack(cb, ack) -> dict | None:
     return msg
 
 
+def sent_msg_id(r) -> int | None:
+    """The ``message_id`` of a sendMessage reply, or None when there is none.
+
+    sendMessage can answer ``{"ok": false, ...}`` without an HTTP error (a 429,
+    a 403, a chat that is gone), and a transport that never raises on a status
+    hands such a body back as is - a bare ``r["result"]["message_id"]`` then
+    drops the handler with a KeyError. None lets the caller degrade (log and
+    skip the follow-up edit) instead."""
+    if isinstance(r, dict) and r.get("ok"):
+        try:
+            return r["result"]["message_id"]
+        except (KeyError, TypeError):
+            return None
+    return None
+
+
 def tag_safe_cut(s: str, n: int) -> str:
     """Cut s[:n], but if the cut lands inside an HTML tag (orphan '<' without a
     following '>'), back up to before the '<'. Prevents TG HTML 400 'Unsupported
@@ -157,6 +181,24 @@ def tag_safe_cut(s: str, n: int) -> str:
 _TAG_RE = re.compile(r"<(/?)([a-zA-Z][\w-]*)(?:\s[^>]*)?>")
 
 
+def _open_tags(s: str) -> list[tuple[str, str]]:
+    """The tags still open at the end of ``s``, in opening order, as
+    ``(name, text)`` pairs: the lower-cased name and the tag as written
+    (``<a href="…">`` keeps its attributes, so it can be reopened verbatim).
+    A closing tag pops its stack down to the matching open tag; a stray closer
+    is left alone."""
+    stack: list[tuple[str, str]] = []
+    for m in _TAG_RE.finditer(s):
+        closing, tag = m.group(1), m.group(2).lower()
+        if closing:
+            if any(t == tag for t, _ in stack):    # pop down to the matching open
+                while stack and stack.pop()[0] != tag:
+                    pass
+        else:
+            stack.append((tag, m.group(0)))
+    return stack
+
+
 def close_open_tags(s: str) -> str:
     """Append closing tags for any HTML tags left open by a cut, in reverse order.
     Outgoing text HTML-escapes user content, so a bare '<' only ever starts a real
@@ -165,16 +207,147 @@ def close_open_tags(s: str) -> str:
     truncation must heal both. NB: this is for FINAL cuts only; tag_safe_cut (used
     to split a stream into chunks) deliberately leaves tags open to ride into the
     next chunk."""
-    stack: list[str] = []
-    for m in _TAG_RE.finditer(s):
-        closing, tag = m.group(1), m.group(2).lower()
-        if closing:
-            if tag in stack:                       # pop down to the matching open
-                while stack and stack.pop() != tag:
-                    pass
+    return s + "".join(f"</{t}>" for t, _ in reversed(_open_tags(s)))
+
+
+def tag_safe_flush_split(buf: str) -> tuple[str, str]:
+    """Split a streaming buffer into ``(head, carry)`` at a tag-safe boundary.
+
+    ``head`` has every HTML tag it opens also closed (safe to ship as a complete
+    sendMessage); ``carry`` is the trailing run that starts with an as-yet
+    unclosed open tag (or a half-streamed '<') and must be prepended to the next
+    buffer. Without this, an overflow flush could ship '…<b>tail' and leave a
+    stray '</b>' for the next message, breaking HTML formatting across the seam.
+
+    ``head + carry == buf`` always. If nothing is dangling, ``carry == ""``."""
+    depth = 0
+    open_start = -1   # offset of the earliest still-open tag in this run
+    for m in _TAG_RE.finditer(buf):
+        if m.group(1):                      # closing tag </x>
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    open_start = -1
+        else:                               # opening tag <x>
+            if depth == 0:
+                open_start = m.start()
+            depth += 1
+    # An unbalanced open tag: carry from where it started.
+    if depth > 0 and open_start >= 0:
+        return buf[:open_start], buf[open_start:]
+    # Otherwise tags are balanced; still guard a half-streamed '<' at the tail.
+    head = tag_safe_cut(buf, len(buf))
+    return head, buf[len(head):]
+
+
+def _close_within(body: str, limit: int) -> tuple[str, str, str]:
+    """Make ``body`` (at most ``limit`` chars) a chunk that is valid HTML on its
+    own: ``(kept, chunk, reopen)`` - the prefix of ``body`` that was kept, the
+    chunk to emit (that prefix plus the closers of its open tags) and the open
+    tags as written, to put in front of what follows. The prefix is shortened
+    (tag-safely) when the closers would push the chunk over the limit. When
+    no prefix carries text beyond its own tags within the limit, the body is
+    shipped as cut, open tags and all - closing them would make no progress."""
+    kept = tag_safe_cut(body, len(body))       # never end on a half-written tag
+    while kept:
+        opened = _open_tags(kept)
+        if not opened:
+            return kept, kept, ""
+        closers = "".join(f"</{t}>" for t, _ in reversed(opened))
+        if len(kept) + len(closers) <= limit:
+            reopen = "".join(text for _, text in opened)
+            if len(kept) > len(reopen):
+                return kept, kept + closers, reopen
+            break
+        kept = tag_safe_cut(kept, limit - len(closers)) if limit > len(closers) else ""
+    return body, body, ""
+
+
+def _rfind_outside_tags(window: str, needle: str, floor: int) -> int:
+    """The start of the last ``needle`` in ``window`` at or past ``floor`` that
+    does not sit inside an HTML tag (the space of ``<a href="…">`` is no
+    boundary); -1 when there is none."""
+    end = len(window)
+    while True:
+        cut = window.rfind(needle, 0, end)
+        if cut < floor:
+            return -1
+        lt, gt = window.rfind("<", 0, cut), window.rfind(">", 0, cut)
+        if lt <= gt:
+            return cut
+        end = lt
+
+
+def split_for_tg(text: str, limit: int, *, sep: str | None = None) -> list[str]:
+    """Split a long message into chunks of at most ``limit`` characters.
+
+    A text within the limit is the single chunk, untouched. A longer one is
+    cut at the latest boundary inside each ``limit``-wide window: with ``sep``
+    (a section separator such as ``SEP``) a ``"\\n" + sep`` line not earlier
+    than a third of the window, so every chunk after the first starts with the
+    separator line; otherwise - or without such a line - a paragraph break
+    (``\\n\\n``), then a line break, then a space, each not earlier than two
+    thirds of the window; failing all, a tag-safe hard cut at the limit.
+    Whitespace around a cut is trimmed on both sides.
+
+    Every chunk is valid HTML on its own: a span that straddles a soft cut
+    moves into the next chunk whole (``tag_safe_flush_split``), and a span too
+    long to move - open from the start of the chunk - is closed at the cut and
+    reopened in the next chunk (the body shortened when the closers would
+    overflow the limit). Each pass consumes at least one character, so the
+    split always terminates."""
+    if limit < 1:
+        raise ValueError(f"limit must be at least 1, not {limit!r}")
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        # The latest boundary in the window, each tier not earlier than its
+        # floor: the separator line, then a paragraph, a line, a space.
+        window = remaining[:limit]
+        cut = _rfind_outside_tags(window, "\n" + sep, limit // 3) if sep else -1
+        if cut < 0:
+            cut = _rfind_outside_tags(window, "\n\n", limit * 2 // 3)
+        if cut < 0:
+            cut = _rfind_outside_tags(window, "\n", limit * 2 // 3)
+        if cut < 0:
+            cut = _rfind_outside_tags(window, " ", limit * 2 // 3)
+        if cut < 0:
+            # Hard cut at the limit, tag-safe (back up before an orphan '<').
+            # tag_safe_cut returns "" when the window opens with an orphan '<'
+            # and no '>' within `limit` - by design, so a real mid-stream split
+            # can ride the half-tag into the next chunk. Here there is no next
+            # buffer: a flat cut at `limit` keeps the loop moving (the stray '<'
+            # is escaped user text or a lone glyph; worst case TG shows it).
+            body = (tag_safe_cut(remaining, limit) or remaining[:limit]).rstrip()
         else:
-            stack.append(tag)
-    return s + "".join(f"</{t}>" for t in reversed(stack))
+            # A soft boundary can still land inside an HTML span - "<b>foo\n\nbar</b>"
+            # cut at the blank line ships an orphan open and an orphan close, which
+            # TG rejects. A span opened before the cut and not closed rides into the
+            # next chunk intact, unless it starts the chunk: carrying it would make
+            # no progress, so the plain cut runs and _close_within heals it.
+            head, carry = tag_safe_flush_split(remaining[:cut])
+            body = head.rstrip() if carry and head.strip() else remaining[:cut].rstrip()
+        kept, chunk, reopen = _close_within(body, limit) if body else ("", "", "")
+        if chunk:                # never emit an all-whitespace chunk
+            chunks.append(chunk)
+        remaining = reopen + remaining[len(kept):].lstrip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def send_long(send, chat_id, text, *, limit: int, reply_markup=None,
+              sep: str | None = None, **kw) -> list:
+    """Send ``text`` in ``split_for_tg`` chunks through ``send(chat_id, chunk,
+    reply_markup=…, **kw)`` - the bot's own ``send_message`` - with the
+    keyboard on the last chunk only, so it docks once at the bottom. Returns
+    the replies in order (one, for a text within the limit)."""
+    chunks = split_for_tg(text, limit, sep=sep)
+    last = len(chunks) - 1
+    return [send(chat_id, chunk, reply_markup=(reply_markup if i == last else None), **kw)
+            for i, chunk in enumerate(chunks)]
 
 
 def truncate(text: str, limit: int, *, suffix: str = "\n…(обрезано)") -> str:

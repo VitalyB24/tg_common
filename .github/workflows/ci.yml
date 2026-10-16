@@ -37,7 +37,21 @@ jobs:
       - name: Lint
         run: python -m ruff check .
 
+      - name: Proxy discipline
+        # The static check every bot forwards to (a bot's
+        # tools/check_proxy_discipline.py locates tg_common and calls run()
+        # here): a function must not reach a name that is neither local, nor
+        # bound at module level, nor a builtin. Run it over this package's
+        # own modules too, so a slip fails here first.
+        run: python tools/check_proxy_discipline.py --root .
+
       - name: Tests
         env:
           PYTHONIOENCODING: utf-8
-        run: python -m pytest tests/ -q
+        run: python -m pytest tests/ -q --junitxml=pytest-report.xml
+
+      - name: The suite ran to the end
+        # pytest writes the report only when the session finishes. A process
+        # killed from inside (os._exit in a stray thread) exits 0 without it,
+        # and the Tests step alone would stay green.
+        run: test -s pytest-report.xml

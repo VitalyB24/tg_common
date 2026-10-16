@@ -8,8 +8,9 @@ tag-safe HTML cut / the long-message splitter and send_long / the message id
 of a sendMessage reply / atomic JSON write), log_redact (token/secret
 scrubbing for bot.log), tg_chart (lazy matplotlib PNG bar charts),
 self_restart (the detached restart trigger and the POSIX restart marker),
-bot_runtime (crash logging, HTTP session, environment, rotating log, the
-bot's username from getMe), polling (startup drain + the long-poll loop),
+bot_runtime (crash logging, the pool that logs its workers' exceptions, HTTP
+session, environment, rotating log, the bot's username from getMe), polling
+(startup drain + the long-poll loop),
 dispatch (per-chat serialized dispatch), scheduler (the background tick loop
 and the throttle stamp), tg_files (multipart uploads,
 getFile downloads, 429 retry_after), token_registry (short tokens for long

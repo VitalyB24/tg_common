@@ -86,6 +86,7 @@ import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
@@ -125,7 +126,7 @@ def install_fake_tg(monkeypatch, bot_mod, *, attr: str = "tg", message_id: int =
 class FakeResponse:
     """A reply as `requests` shapes it, for a FakeSession queue: the status,
     `json()` (the `payload` - a successful sendMessage by default - raised
-    when it is an exception; `json_error` raises the ValueError a non-JSON
+    when it is an exception; `json_error` raises the requests JSONDecodeError a non-JSON
     body gives), `text` / `content` for the callers that read an error body,
     `raise_for_status` with the HTTPError of a 4xx / 5xx carrying the reply,
     and the context-manager protocol of a streamed download."""
@@ -142,7 +143,7 @@ class FakeResponse:
 
     def json(self):
         if self._json_error:
-            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+            raise requests.exceptions.JSONDecodeError("Expecting value", "", 0)
         if isinstance(self._payload, Exception):
             raise self._payload
         return self._payload
@@ -210,43 +211,92 @@ def isolate_auth(monkeypatch, auth, tmp_path, *, dynamic: Iterable[int] = _DEFAU
         monkeypatch.setattr(auth, "env_whitelist", set(env_whitelist))
 
 
-class _Future:
-    def add_done_callback(self, cb) -> None:
-        pass
+class _PendingFuture(Future):
+    """The Future a DummyPool hands out: a real concurrent.futures.Future that
+    drain() completes, so done-callbacks fire and result() / exception() answer
+    for the task once it ran. Nothing else ever completes it, so a read before
+    drain() would block forever: it fails loudly instead."""
+
+    def _ensure_done(self) -> None:
+        if not self.done():
+            raise RuntimeError("DummyPool: the task has not run yet - call drain() first")
 
     def result(self, timeout=None):
-        return None
+        self._ensure_done()
+        return super().result(timeout)
+
+    def exception(self, timeout=None):
+        self._ensure_done()
+        return super().exception(timeout)
 
 
 class DummyPool:
     """A thread-pool double that records submits without running them.
 
     `submits` holds `(fn.__name__, args, kwargs)` for assertions by name,
-    `raw` holds the callables themselves; drain() runs one generation of them."""
+    `raw` holds the callables themselves; drain() runs one generation of them.
+    submit() returns a real Future that drain() completes with the task's
+    result or exception (its done-callbacks fire then); reading it before
+    drain() raises RuntimeError instead of blocking forever."""
 
     def __init__(self):
         self.submits: list[tuple[str, tuple, dict]] = []
         self.raw: list[tuple[Callable, tuple, dict]] = []
+        self._futures: dict[int, Future] = {}   # id(entry in raw) -> its Future
 
     def submit(self, fn, *a, **kw):
         self.submits.append((getattr(fn, "__name__", str(fn)), a, kw))
-        self.raw.append((fn, a, kw))
-        return _Future()
+        entry = (fn, a, kw)
+        self.raw.append(entry)
+        fut = _PendingFuture()
+        self._futures[id(entry)] = fut
+        return fut
 
     def drain(self) -> list:
         """Run the calls submitted so far, once; anything they submit while
-        running stays queued for the next drain. Returns their results."""
+        running stays queued for the next drain. Returns their results.
+
+        Like the pool it stands in for, one failing task does not stop the
+        others of its generation: every task runs and every Future completes
+        (a task cancelled before drain() is skipped); the first failure is
+        then re-raised so a test cannot miss it."""
         batch, self.raw = self.raw, []
-        return [fn(*a, **kw) for fn, a, kw in batch]
+        results: list = []
+        first_error: Exception | None = None
+        for entry in batch:
+            fn, a, kw = entry
+            fut = self._futures.pop(id(entry), None)
+            if fut is not None and not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                value = fn(*a, **kw)
+            except Exception as e:
+                if fut is not None:
+                    fut.set_exception(e)
+                if first_error is None:
+                    first_error = e
+                continue
+            if fut is not None:
+                fut.set_result(value)
+            results.append(value)
+        if first_error is not None:
+            raise first_error
+        return results
 
 
 class SyncPool:
     """A thread-pool double that runs the submitted call inline (for tests of
-    the heavy action itself); submit() returns None like the bots' copies."""
+    the heavy action itself). submit() returns the completed Future of that
+    run - the task's result or its exception - so done-callbacks fire at once
+    and result() / exception() answer as after a real pool finished the task."""
 
     def submit(self, fn, *a, **kw):
-        fn(*a, **kw)
-        return None
+        fut: Future = Future()
+        try:
+            fut.set_result(fn(*a, **kw))
+        except Exception as e:
+            fut.set_exception(e)
+        return fut
 
 
 class DenyAuth:
@@ -336,6 +386,10 @@ def block_real_network(monkeypatch) -> list[str]:
     the real call raises offline. Returns the list the stubs record into
     (`"<where> <target>"`, bot tokens redacted).
 
+    The DNS stub keeps the real call's first step: a str host goes through the
+    idna codec, so an empty or over-long label raises UnicodeError before any
+    attempt is recorded - the same failure getaddrinfo gives offline.
+
     socket.socketpair() keeps working: on Windows it is a loopback listen plus
     a connect inside this process (asyncio makes one for every event loop), so
     that one connect goes through; any other connect, loopback too, is blocked."""
@@ -364,9 +418,16 @@ def block_real_network(monkeypatch) -> list[str]:
         finally:
             pairing.active = False
 
+    def dns_target(host, *a, **k):
+        # The real getaddrinfo encodes a str host with the idna codec before any
+        # lookup, so an empty or over-long label is a UnicodeError raised here,
+        # before the attempt is recorded - never a gaierror.
+        if isinstance(host, str):
+            host.encode("idna")
+        return host
+
     monkeypatch.setattr(socket, "getaddrinfo",
-                        _stub("socket.getaddrinfo", lambda host, *a, **k: host,
-                              socket.gaierror))
+                        _stub("socket.getaddrinfo", dns_target, socket.gaierror))
     monkeypatch.setattr(socket.socket, "connect", connect)
     monkeypatch.setattr(socket, "socketpair", socketpair)
     monkeypatch.setattr(urllib.request, "urlopen",

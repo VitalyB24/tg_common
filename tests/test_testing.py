@@ -56,7 +56,7 @@ def test_dummy_pool_records_and_drains_one_generation():
 
     fut = pool.submit(first, 1, k=2)
     fut.add_done_callback(lambda f: None)
-    assert fut.result() is None
+    assert not fut.done()                          # not run yet: drain() completes it
     assert pool.submits == [("first", (1,), {"k": 2})]
     assert submitted(pool) == ["first"]
     pool.drain()
@@ -66,9 +66,9 @@ def test_dummy_pool_records_and_drains_one_generation():
     assert ran[-1] == "again"
 
 
-def test_sync_pool_runs_inline_and_returns_none():
+def test_sync_pool_runs_inline_and_returns_a_done_future():
     ran = []
-    assert SyncPool().submit(lambda x: ran.append(x), 3) is None
+    assert SyncPool().submit(lambda x: ran.append(x), 3).done()
     assert ran == [3]
 
 

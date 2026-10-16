@@ -53,7 +53,7 @@ def test_strip_prefix_default_rule():
     assert strip_button_prefix("/plain") == "/plain"
     assert strip_button_prefix("hello there") == "hello there"
     assert strip_button_prefix("   ") == ""
-    assert strip_button_prefix("5 things to fix") == "things to fix"   # digit token has no letter
+    assert strip_button_prefix("5 things to fix") == "5 things to fix"   # digit token is content
 
 
 def test_strip_prefix_commands_only_rule():

@@ -16,8 +16,12 @@ Two layouts share the one analysis:
   * ``flat`` - the top-level ``*.py`` of a single-directory bot
     (``flat_modules``), minus ``bot.py`` itself (the namespace being proxied),
     ``conftest.py`` and the ``make-`` / ``test_`` / ``_streaming_smoke``
-    files. A module with a star import (``from x import *``) cannot be
-    analysed this way and is skipped with a note.
+    files. A star import of a module next to the file (``from x import *``
+    or ``from .x import *`` with ``x.py`` in the same directory) is read from
+    that file's own top-level bindings - its literal ``__all__`` when it has
+    one, else its public names, star imports followed - and the module is
+    analysed like any other; a module whose star import cannot be read that
+    way (a library, a dotted or a missing module) is skipped with a note.
   * ``package`` - the controller modules of a package (``package_modules``):
     the files matching the patterns plus every module of the package that
     reaches for the late-binding proxies (the ``_bot_proxy`` marker), so a
@@ -30,7 +34,10 @@ A bot keeps a thin ``tools/check_proxy_discipline.py`` forwarder that locates
 file is also a CLI, as a module (``python -m tg_common.tools.check_proxy_discipline
 --root DIR``) and as a plain script (stdlib only, nothing to import).
 
-Exit codes: 0 - clean; 1 - violations (listed per file / function / name).
+Exit codes: 0 - clean; 1 - violations (listed per file / function / name), or - under
+``--strict`` (``run(..., strict=True)``) - a flat-layout module skipped for its star import:
+such a module's bare globals pass unseen, and the switch makes that skip a failure instead
+of a note.
 """
 from __future__ import annotations
 
@@ -107,24 +114,86 @@ def _module_bindings(tree: ast.Module) -> set[str]:
     return names
 
 
-def _has_star_import(tree: ast.Module) -> bool:
-    return any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
-               for n in ast.walk(tree))
+def _star_sources(tree: ast.Module) -> list[tuple[str | None, int]]:
+    """The ``(module, level)`` of every ``from ... import *`` in ``tree``."""
+    return [(n.module, n.level) for n in ast.walk(tree)
+            if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)]
+
+
+def _literal_all(tree: ast.Module) -> list[str] | None:
+    """The strings of a top-level ``__all__ = [...]`` / ``(...)`` literal; None
+    when there is none, or when ``__all__`` is also built some other way (an
+    augmented assignment, a call, an ``append``) - then every public name is
+    the only safe assumption."""
+    names: list[str] | None = None
+    for node in tree.body:
+        targets = (node.targets if isinstance(node, ast.Assign)
+                   else [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else [])
+        if not any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+            continue
+        value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
+        if not (isinstance(value, (ast.List, ast.Tuple))
+                and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts)):
+            return None
+        names = [e.value for e in value.elts]
+    if any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "__all__"
+           for n in ast.walk(tree)):
+        return None
+    return names
+
+
+def _star_bindings(path: Path, tree: ast.Module,
+                   seen: tuple[Path, ...] = ()) -> tuple[set[str], bool]:
+    """What the star imports of the module at ``path`` bring in: the names,
+    and whether every one of them could be read. A readable source is a
+    module next to the file - ``from x import *`` or ``from .x import *``
+    with ``x.py`` in the same directory; its exports are its literal
+    ``__all__`` or else its public top-level bindings plus what its own star
+    imports bring in (followed the same way; a cycle adds nothing new).
+    Anything else - a library, a dotted or a deeper relative module, a
+    missing or unparsable file - cannot be read."""
+    names: set[str] = set()
+    complete = True
+    seen = seen + (path.resolve(),)
+    for module, level in _star_sources(tree):
+        file = path.parent / f"{module}.py" if module and "." not in module and level <= 1 else None
+        if file is None or not file.is_file():
+            complete = False
+            continue
+        if file.resolve() in seen:
+            continue
+        try:
+            sub = ast.parse(file.read_text(encoding="utf-8-sig"), str(file))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            complete = False
+            continue
+        exported = _literal_all(sub)
+        if exported is None:
+            sub_names, sub_complete = _star_bindings(file, sub, seen)
+            complete = complete and sub_complete
+            exported = [n for n in _module_bindings(sub) | sub_names
+                        if not n.startswith("_") and n != "*"]
+        names.update(exported)
+    return names, complete
 
 
 def check_file(path: Path, *, skip_star_imports: bool = True) -> list[tuple[str, str]] | None:
     """The ``(function, name)`` pairs of ``path`` where a function reaches for
     a name that is neither local, nor bound at the module's top level, nor a
-    builtin; an empty list for a clean module. None when the module has a star
-    import and ``skip_star_imports`` is on (such a module cannot be analysed
-    this way). The file is read as ``utf-8-sig``, so a BOM does not count as
+    builtin; an empty list for a clean module. The names a star import of a
+    module next to the file brings in (``_star_bindings``) count as bound at
+    the top level. None when a star import cannot be read that way and
+    ``skip_star_imports`` is on (such a module cannot be analysed); with it
+    off the module is analysed with the names that could be read. The file
+    is read as ``utf-8-sig``, so a BOM does not count as
     a syntax error."""
     src = path.read_text(encoding="utf-8-sig")
     tree = ast.parse(src, str(path))
-    if skip_star_imports and _has_star_import(tree):
+    star_names, star_complete = _star_bindings(path, tree)
+    if skip_star_imports and not star_complete:
         return None
     top = symtable.symtable(src, str(path), "exec")
-    module_names = _module_bindings(tree)
+    module_names = _module_bindings(tree) | star_names
     bad: list[tuple[str, str]] = []
 
     def walk(scope):
@@ -183,12 +252,14 @@ def _relative(path: Path, root: Path) -> Path:
 
 
 def run(root: Path, files: list[Path], *, layout: str, hint: str,
-        out: Callable[[str], object] = print) -> int:
+        out: Callable[[str], object] = print, strict: bool = False) -> int:
     """Check ``files`` (paths under ``root``), print one line per violation
     and the summary line through ``out``, and return the exit code: 0 clean,
     1 with violations. ``layout`` picks the flat or the package conventions
     (the star-import skip and its count are the flat layout's; an empty
-    package set is a skip, not a failure); ``hint`` ends every violation line."""
+    package set is a skip, not a failure); ``hint`` ends every violation line.
+    With ``strict`` a flat-layout skip is a failure too: the summary line is
+    followed by its own line and the exit code is 1."""
     if layout not in LAYOUTS:
         raise ValueError(f"layout must be one of {LAYOUTS}, not {layout!r}")
     if layout == "package" and not files:
@@ -214,6 +285,9 @@ def run(root: Path, files: list[Path], *, layout: str, hint: str,
         out(f"check_proxy_discipline: OK - {scanned} module(s) clean, {skipped} skipped")
     else:
         out(f"check_proxy_discipline: OK - {len(files)} module(s) clean")
+    if strict and skipped:
+        out(f"check_proxy_discipline: {skipped} module(s) skipped (star import) - fail under --strict")
+        return 1
     return 0
 
 
@@ -239,12 +313,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-prefix", action="append", default=None, metavar="P",
                     help="flat layout: a file-name prefix to leave out; repeatable, added to "
                          "the default set (" + ", ".join(SKIP_PREFIXES) + ")")
+    ap.add_argument("--strict", action="store_true",
+                    help="flat layout: a module skipped for its star import fails the run "
+                         "(exit 1) instead of only being noted")
     args = ap.parse_args(argv)
     root = Path(args.root).resolve()
     if args.layout == "flat":
         files = flat_modules(root, skip_names=SKIP_NAMES | set(args.skip or ()),
                              skip_prefixes=SKIP_PREFIXES + tuple(args.skip_prefix or ()))
-        return run(root, files, layout="flat", hint=FLAT_HINT)
+        return run(root, files, layout="flat", hint=FLAT_HINT, strict=args.strict)
     if not args.package:
         ap.error("--layout package needs --package NAME")
     files = package_modules(root, args.package, tuple(args.pattern or PATTERNS))

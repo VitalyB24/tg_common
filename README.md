@@ -17,7 +17,7 @@ scripts for Windows Scheduled Tasks are described in
 
 | Module | Purpose |
 |---|---|
-| `bot_runtime` | What `bot.py` needs before the first update: crash logging for a console-less service, the keep-alive Bot-API session, environment loading (`<PREFIX>_TG_TOKEN` / `_CHAT_ID` / `_AUTH_CODE`), the rotating log file with the redacting formatter, the bot's own username from `getMe` with a fallback (`resolve_bot_username`) |
+| `bot_runtime` | What `bot.py` needs before the first update: crash logging for a console-less service and the thread pool that logs its workers' exceptions (`LoggingPool`), the keep-alive Bot-API session, environment loading (`<PREFIX>_TG_TOKEN` / `_CHAT_ID` / `_AUTH_CODE`), the rotating log file with the redacting formatter, the bot's own username from `getMe` with a fallback (`resolve_bot_username`) |
 | `polling` | The getUpdates loop: offset and backoff helpers, the startup drain, `run_long_poll` with exponential backoff, the `409` floor and per-update isolation; how a poll is fetched and dispatched is passed in |
 | `dispatch` | Per-chat serialization: a lock per chat registered only for authorized chats, and the serialized dispatch of one private-chat update |
 | `scheduler` | The two idioms around periodic work: `run_ticker`, a named daemon thread that calls, logs a failure and pauses on a stop event; `Throttle`, "at most once per interval" as a stamp under a lock. What a tick does stays with the bot |

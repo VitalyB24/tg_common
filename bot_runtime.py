@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,7 +34,12 @@ def install_crash_logging(log: logging.Logger, crash_log_path) -> None:
     """Make fatal errors visible: production runs as pythonw (no stderr), so an
     unhandled exception in the main thread, a worker/daemon thread, or a hard
     C-level crash would otherwise vanish with no trace. Hard faults go to
-    ``crash_log_path`` via faulthandler; Python-level ones into ``log``."""
+    ``crash_log_path`` via faulthandler; Python-level ones into ``log``.
+
+    A task of a thread pool is the exception: the executor catches whatever
+    it raises and parks it in the Future, so the thread hook never runs and
+    a bot that never reads that Future loses the error. Pools therefore use
+    ``LoggingPool`` below."""
     try:
         import faulthandler
         fh = open(crash_log_path, "a", buffering=1)
@@ -55,6 +61,51 @@ def install_crash_logging(log: logging.Logger, crash_log_path) -> None:
         log.critical("UNHANDLED exception in thread %s", getattr(args.thread, "name", "?"),
                      exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
     threading.excepthook = _thread_excepthook
+
+
+class LoggingPool(ThreadPoolExecutor):
+    """A ``ThreadPoolExecutor`` whose tasks' exceptions reach the log.
+
+    The executor catches whatever a submitted call raises and parks it in the
+    Future; the thread hook of ``install_crash_logging`` never sees it, so a
+    bot that submits fire-and-forget (nobody reads the Future) lost such a
+    crash without a trace. ``submit`` here wraps the call: the exception is
+    logged first, with its traceback and the task's name; then, when given,
+    ``notify(exc, name, args, kwargs)`` runs best-effort (a bot's notice to
+    the chat - its own failure is a WARNING with a traceback and never hides
+    the log line); then the exception is raised again, so the Future carries
+    it for a caller that does read ``.result()``. ``KeyboardInterrupt`` passes
+    through silently, as the thread hook lets it; ``SystemExit`` and every
+    other ``BaseException`` are logged and reported too, because inside a
+    pool task they end nothing - the executor parks them like any error.
+    ``executor_kwargs`` go to ``ThreadPoolExecutor`` (``max_workers``,
+    ``thread_name_prefix``)."""
+
+    def __init__(self, log: logging.Logger, *, notify: Callable | None = None,
+                 **executor_kwargs):
+        super().__init__(**executor_kwargs)
+        self._log = log
+        self._notify = notify
+
+    def submit(self, fn, /, *args, **kwargs):
+        log, notify = self._log, self._notify
+        name = getattr(fn, "__name__", None) or repr(fn)
+
+        def _run():
+            try:
+                return fn(*args, **kwargs)
+            except KeyboardInterrupt:
+                raise
+            except BaseException as e:
+                log.exception("UNHANDLED exception in pool task %s: %s",
+                              name, type(e).__name__)
+                if notify is not None:
+                    try:
+                        notify(e, name, args, kwargs)
+                    except Exception:
+                        log.warning("pool task %s: crash notice failed", name, exc_info=True)
+                raise
+        return super().submit(_run)
 
 
 def make_session(*, pool_connections: int = 10, pool_maxsize: int = 20) -> requests.Session:

@@ -64,6 +64,10 @@ from tg_common.tg_files import retry_after_secs
 
 _BACKOFFS = ("fixed", "exponential")
 
+# answerCallbackQuery.text takes 0-200 characters (Bot API): a longer toast is a
+# 400 the method would swallow, leaving the button spinning on the user's side.
+_ACK_TEXT_LIMIT = 200
+
 
 @dataclass(frozen=True)
 class Retry429:
@@ -111,7 +115,9 @@ class TgClient:
         ``Retry429``); without it a 429 is a 4xx. ``raise_on_status=False``
         returns the parsed body of ANY status instead of raising (a body that is
         not JSON becomes ``{"ok": False, "description": "non-json response
-        (status N)"}``), and then only network failures are retried or raised."""
+        (status N)"}``), and then only network failures are retried or raised; a
+        reply that is not ok is logged at WARNING ("message is not modified" at
+        INFO) and returned all the same."""
         if backoff not in _BACKOFFS:
             raise ValueError(f"backoff must be one of {_BACKOFFS}, not {backoff!r}")
         self._bot_ref = bot_ref
@@ -169,6 +175,15 @@ class TgClient:
                         self._flood_wait(b, method, data,
                                          self._on_429.max_retries - flood_left)
                         continue
+                    if isinstance(data, dict) and not data.get("ok"):
+                        # The caller on this path judges the reply by .get("ok")
+                        # and may drop a failure without a word: leave one line.
+                        # The benign "message is not modified" of an unchanged
+                        # edit is INFO (edit_message treats it so); the rest WARNING.
+                        desc = str(data.get("description") or data)
+                        note = b.log.info if "message is not modified" in desc else b.log.warning
+                        note("tg %s: ok=false %s %.300s", method,
+                             data.get("error_code", status), b._redact(desc))
                     return data
                 if status == 429 and flood_left > 0:
                     try:
@@ -288,7 +303,13 @@ class TgClient:
             return None
 
     def answer_callback(self, cb_id: str, text: str = "") -> None:
+        """answerCallbackQuery, best-effort: a failure is logged and never raised
+        into the handler. ``text`` (the toast) is capped at the Bot API's 200
+        characters — 199 code points plus an ellipsis — so an over-long toast
+        arrives shortened instead of as a 400 that leaves the button spinning."""
         b = self._bot_ref()
+        if isinstance(text, str) and len(text) > _ACK_TEXT_LIMIT:
+            text = text[:_ACK_TEXT_LIMIT - 1] + "…"
         try:
             b.tg("answerCallbackQuery", callback_query_id=cb_id, text=text)
         except Exception as e:

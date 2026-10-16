@@ -63,14 +63,30 @@ def fill_bar(pct: float, width: int = 12, *, filled: str = "▰", empty: str = "
     return filled * n + empty * (width - n)
 
 
+_KEYCAP_BASES = frozenset("0123456789#*")
+
+
+def _is_keycap(token: str) -> bool:
+    """True for a keycap emoji such as 1️⃣ or #️⃣: one character of 0-9#*, an
+    optional U+FE0F and the combining U+20E3 - a drawn sign, not a number."""
+    if "\u20e3" not in token:
+        return False
+    base = token.replace("\ufe0f", "").replace("\u20e3", "")
+    return len(base) == 1 and base in _KEYCAP_BASES
+
+
 def strip_button_prefix(text: str, *, commands_only: bool = False) -> str:
     """Drop the leading "emoji + space" token of a reply-keyboard label, so a
     tap on «📁 /sources» arrives as «/sources» and «🏥 фарма» as «фарма».
 
-    The first token counts as decoration when it has no letter and no '/'.
+    The first token counts as decoration when it has no letter, no digit and
+    no '/': a token of digits and signs is content, so «5 things to fix»,
+    «10.0.0.1:8080 admin pw» and «2024-10-16 отчёт» keep their first word.
+    A keycap («1️⃣ пункт», «#️⃣ tag» - one of 0-9#* drawn with U+20E3) is an
+    emoji, not a number, and is dropped like any other decoration.
     With commands_only=True the rule is stricter - the token must have no
     alphanumerics at all AND the rest must be a /command - so ordinary text
-    such as «5 things to fix» or «❗ важно» keeps its first word."""
+    such as «❗ важно» keeps its first word."""
     text = text.strip()
     if not text:
         return text
@@ -81,7 +97,7 @@ def strip_button_prefix(text: str, *, commands_only: bool = False) -> str:
     if commands_only:
         decorated = rest.startswith("/") and not any(c.isalnum() or c == "/" for c in head)
     else:
-        decorated = not any(c.isalpha() or c == "/" for c in head)
+        decorated = _is_keycap(head) or not any(c.isalnum() or c == "/" for c in head)
     return rest.strip() if decorated else text
 
 

@@ -32,7 +32,8 @@ Two layouts share the one analysis:
 A bot keeps a thin ``tools/check_proxy_discipline.py`` forwarder that locates
 ``tg_common`` and calls ``run`` with its layout (the README shows it). This
 file is also a CLI, as a module (``python -m tg_common.tools.check_proxy_discipline
---root DIR``) and as a plain script (stdlib only, nothing to import).
+--root DIR``) and as a plain script (stdlib only, nothing to import);
+``--root`` defaults to the current directory.
 
 Exit codes: 0 - clean; 1 - violations (listed per file / function / name), or - under
 ``--strict`` (``run(..., strict=True)``) - a flat-layout module skipped for its star import:

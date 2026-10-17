@@ -149,7 +149,17 @@ class TgClient:
         4xx is deterministic and raises immediately so the caller's fallback (e.g.
         parse_mode strip) can run. ``http_timeout`` and ``retries`` are reserved
         transport kwargs, never part of the JSON payload (no Bot API method takes
-        fields of those names); ``None`` means the client's default."""
+        fields of those names); ``None`` means the client's default.
+
+        With ``raise_on_status=False`` no HTTP status raises or retries: the parsed
+        body of any status (4xx and 5xx included) comes back as the dict it is, for
+        the callers that judge a reply by ``.get("ok")``. An ``ok=false`` body
+        leaves one log line (INFO for the benign "message is not modified", WARNING
+        for the rest, the description redacted); a 429 waits per ``on_429`` and
+        retries while that budget lasts, then its body is returned like any other;
+        a non-JSON page (a proxy / CDN error) degrades to ``{"ok": False,
+        "description": "non-json response (status N)"}`` with a WARNING. A
+        connection / timeout failure still retries and raises as above."""
         b = self._bot_ref()
         url = f"https://api.telegram.org/bot{b.TG_TOKEN}/{method}"
         timeout = self._default_timeout if http_timeout is None else http_timeout

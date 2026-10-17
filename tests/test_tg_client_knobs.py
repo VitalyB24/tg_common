@@ -27,7 +27,7 @@ class _BareResp:
 
     def json(self):
         if self._html:
-            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+            raise requests.exceptions.JSONDecodeError("Expecting value", "", 0)
         return self._payload
 
 

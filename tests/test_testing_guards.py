@@ -9,6 +9,7 @@ import asyncio
 import copy
 import inspect
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -33,6 +34,41 @@ no_real_network = tg_testing.no_real_network   # registers the shared fixture in
 class _Url:
     def __str__(self):
         return "https://api.telegram.org/bot9:T-t/getMe"
+
+
+_SUMMARY_LINE = re.compile(r"^=*\s*(\d+ \w+(?:, \d+ \w+)*) in \d+(?:\.\d+)?s\b", re.M)
+
+
+def _outcome_counts(stdout: str) -> dict[str, int]:
+    """Outcome counts from a child pytest's final summary line, e.g.
+    "2 passed, 1 warning, 1 error in 0.07s" -> {"passed": 2, "error": 1}.
+    Warnings are left out: a plugin of the host interpreter may add one (a
+    deprecation notice) without changing what the guard under test did."""
+    lines = _SUMMARY_LINE.findall(stdout)
+    assert lines, stdout
+    counts: dict[str, int] = {}
+    for n, word in re.findall(r"(\d+) (\w+)", lines[-1]):
+        word = {"errors": "error", "warnings": "warning"}.get(word, word)
+        if word != "warning":
+            counts[word] = int(n)
+    return counts
+
+
+@pytest.mark.parametrize("stdout, expected", [
+    ("..\n2 passed, 1 error in 0.07s\n", {"passed": 2, "error": 1}),
+    ("..\n2 passed, 1 warning, 1 error in 0.07s\n", {"passed": 2, "error": 1}),
+    ("1 failed, 2 passed, 3 warnings, 2 errors in 1.13s\n", {"failed": 1, "passed": 2, "error": 2}),
+    ("===== 2 passed in 61.20s (0:01:01) =====\n", {"passed": 2}),
+    ("1 passed in 9.0s\n...\n2 passed, 1 error in 0.07s\n", {"passed": 2, "error": 1}),
+    ("1 warning in 0.01s\n", {}),
+])
+def test_outcome_counts_reads_the_last_summary_line(stdout, expected):
+    assert _outcome_counts(stdout) == expected
+
+
+def test_outcome_counts_needs_a_summary_line():
+    with pytest.raises(AssertionError):
+        _outcome_counts("Traceback (most recent call last):\n  ...\n")
 
 
 def test_redact_bot_token_hides_only_the_token_segment():
@@ -145,7 +181,7 @@ def test_no_real_network_fails_the_test_at_teardown_unless_cleared(tmp_path):
                        capture_output=True, text=True, encoding="utf-8", timeout=120)
     out = p.stdout + p.stderr
     assert p.returncode == 1, out
-    assert "2 passed, 1 error" in out, out
+    assert _outcome_counts(p.stdout) == {"passed": 2, "error": 1}, out
     assert "ERROR at teardown of test_leaves_the_attempt_in_place" in out, out
     assert "test attempted real network I/O: requests get https://api.telegram.org/bot***/getMe" in out, out
     assert "FAKE-secret" not in out, out
@@ -312,7 +348,7 @@ def test_attribute_tripwire_with_request_fails_a_test_whose_use_was_swallowed(tm
                        capture_output=True, text=True, encoding="utf-8", timeout=120)
     out = p.stdout + p.stderr
     assert p.returncode == 1, out
-    assert "1 failed, 2 passed, 1 error" in out, out
+    assert _outcome_counts(p.stdout) == {"failed": 1, "passed": 2, "error": 1}, out
     assert "ERROR at teardown of test_swallowed_by_the_code_under_test" in out, out
     assert "the code under test caught the tripwire and went on: " \
            "test reached store.connect() - use a temp store" in out, out
@@ -383,6 +419,6 @@ def test_no_hard_exit_keeps_the_run_alive_and_fails_the_session(tmp_path):
                        capture_output=True, text=True, encoding="utf-8", timeout=120)
     out = p.stdout + p.stderr
     assert p.returncode == 1, out
-    assert "2 passed" in out and "1 error" in out, out
+    assert _outcome_counts(p.stdout) == {"passed": 2, "error": 1}, out
     assert "the suite reached os._exit: os._exit(0) during" in out, out
     assert "restart-timer" in out, out

@@ -61,6 +61,9 @@ scripts for Windows Scheduled Tasks are described in
 | Module | Purpose |
 |---|---|
 | `tools/check_proxy_discipline` | The static check behind every bot's `tools/check_proxy_discipline.py`: in a module split out of `bot.py`, a function that reaches for a bare global (neither local, nor bound at the module's top level, nor a builtin - a missed call-time `import bot` / proxy prefix, or a write-only `global X`) is a violation. Two layouts share the analysis: `flat` (the top-level modules of a bot, star-import modules skipped with a note) and `package` (the controller modules of a package, by pattern or by the `_bot_proxy` marker). Also a CLI: `python -m tg_common.tools.check_proxy_discipline --root DIR [--layout package --package NAME --pattern GLOB]` |
+| `tools/local_ci` | Repeats a repository's CI workflow on the developer's machine before a push: reads the repository's own `.github/workflows/ci.yml` on every run (the steps, their order, shells and environment variables; a construct it cannot reproduce stops the run instead of being skipped), exports the code from git - the index by default, never the working tree - into a workspace laid out as the workflow lays it out, builds a fresh virtual environment, an empty home folder and an environment from scratch for each Python version, runs the steps and prints one table: repository, Python version, step. Commands `run`, `slow` and `timers`; `python tools/local_ci.py --help` |
+| `tools/local_ci_slow` | The pytest plugin behind `local_ci.py slow`: it stalls the test's own thread between its lines, makes the other threads late, makes the clocks tick 64 times a second or repeats the test, so that a test racing a short timer fails every time here instead of now and then on CI |
+| `tools/local_ci_timers` | The scanner behind `local_ci.py timers`: lists the places in test files that depend on real time (a fixed sleep under a second, a wait or a delay under 0.2 s, an assert on measured time) and the tests they belong to |
 
 ## How the bots consume it
 
@@ -167,6 +170,43 @@ The tests cover the edge cases that earlier audits turned up: auth comparing
 encoded bytes so a non-ASCII code cannot break the check, tokens redacted from
 tracebacks, JSON written atomically so a crash leaves no half-file, and charts
 rendered on a machine with no display.
+
+### The CI run, on this machine
+
+`tools/local_ci.py` repeats a repository's CI workflow locally, before
+anything is pushed - for this package and for every repository that keeps a
+clone of it next door. It reads the repository's own
+`.github/workflows/ci.yml` on every run, takes the code from the git index
+(what the next commit will contain, without untracked files), lays the
+workspace out the way the workflow does, and for each Python version of the
+matrix builds a fresh environment with the newest packages the requirement
+files allow; then it runs the workflow's steps with the workflow's
+environment variables and prints one table: repository, Python version, step.
+
+```
+python tools/local_ci.py run
+python tools/local_ci.py run --all
+python tools/local_ci.py run --python 3.12
+python tools/local_ci.py run --source HEAD
+python tools/local_ci.py slow
+python tools/local_ci.py timers
+```
+
+`run` alone takes every step of this repository on both Python versions;
+`--all` takes every clone next to this one that has a workflow, `--python`
+keeps one version, `--source HEAD` tests the last commit instead of the
+index. `slow` runs the timer-dependent tests on a simulated slow CI machine,
+`timers` lists those tests.
+
+It needs PyYAML (in `requirements-dev.txt`), an interpreter of each matrix
+version (`--python 3.12=PATH`, a `LOCAL_CI_PYTHON_3_12` variable, a copy
+under `<root>/python/`, the `py` launcher or `python3.12` on PATH) and a root
+folder outside the repositories for its environments (`LOCAL_CI_ROOT`). The
+root must not sit below a folder that holds the clones: code that looks for a
+neighbouring package by walking up the tree would find the real clone there
+even when a workflow forgot to check it out. CI for this package runs on
+Ubuntu: a local run on Windows checks the Python versions, the fresh packages
+and the committed file set, but not what depends on the operating system.
 
 ## License
 

@@ -1,6 +1,6 @@
 pytest>=9.2.0,<10
-ruff>=0.17.3,<0.18
+ruff>=0.17.6,<0.18
 # Lazy runtime dep of tg_chart.bar(); the suite exercises it. One line for all
 # supported interpreters (3.12+), so Dependabot bumps land in a single place.
 matplotlib>=3.11.2
-PyYAML>=6.0.3,<7
+PyYAML>=6.0.4,<7

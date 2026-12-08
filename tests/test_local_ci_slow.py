@@ -5,6 +5,7 @@ patches is put back. The plugin is driven the way it is used - by a child pytest
 import json
 import os
 import queue
+import shlex
 import subprocess
 import sys
 import threading
@@ -199,9 +200,10 @@ def test_the_plugin_takes_its_own_options_out_of_the_environment(tmp_path):
     (tests / "test_child.py").write_text(CHILD, encoding="utf-8")
     report = tmp_path / "report.json"
     env = {key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"}
+    # Quoted the way local_ci.py builds the variable: the temp folder may have a space in its path.
+    own_options = shlex.join(["-p", "local_ci_slow", "--slow-runner=repeat", f"--slow-report={report.as_posix()}"])
     env.update({"PYTHONPATH": os.pathsep.join([str(plugin_folder), str(kept)]), "KEPT_FOLDER": str(kept),
-                "PYTEST_ADDOPTS": "-p no:cacheprovider -p local_ci_slow --slow-runner=repeat "
-                                  f"--slow-report={report.as_posix()}"})
+                "PYTEST_ADDOPTS": f"-p no:cacheprovider {own_options}"})
     proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "tests"], cwd=tmp_path, env=env,
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
                           stdin=subprocess.DEVNULL)

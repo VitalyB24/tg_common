@@ -38,6 +38,28 @@ The update builders `cb_update` / `msg_update` give the callback_query and
 message dicts the handler tests feed in (the bare object, or the whole update
 with `wrap=True`).
 
+What a test reads back or scripts, beyond `methods` / `texts` / `edits` /
+`acks` over the recorded calls: `ack_texts` gives the toasts of the recorded
+answerCallbackQuery calls, and `kb_buttons` / `kb_callbacks` / `kb_texts` the
+buttons, the callback data and the labels of an inline keyboard as flat lists.
+`bot_api_error` builds the HTTPError of a call the Bot API refused, for a fake
+`tg` that must fail the way the transport does (the description in the reply's
+body, readable as `text` and as `json()` alike):
+
+    def refuse(method, **kw):
+        raise bot_api_error("Bad Request: message can't be deleted")
+    monkeypatch.setattr(bot, "tg", refuse)
+
+`OverlapProbe` answers "do two calls ever run the guarded step at once?"
+without a sleep in the test: `enter()` goes into the stub of the guarded step,
+`run()` starts the second call once the first is inside, and `max_inside` is 1
+when the calls went one at a time:
+
+    probe = OverlapProbe()
+    monkeypatch.setattr(bot, "handle_message", lambda msg: probe.enter())
+    probe.run(lambda: bot.process_update(first), lambda: bot.process_update(second))
+    assert probe.max_inside == 1
+
 Three suite-wide guards live here as well: `no_real_network`, a fixture that
 blocks every way out of the process and fails the test that tried (naming the
 target, bot tokens redacted); `attribute_tripwire`, which swaps a module
@@ -69,6 +91,18 @@ the whole suite:
                                             "give the test its own connection: db.connect(':memory:')",
                                             request=request)
 
+The auth store belongs to the same recipe: a grant or a revoke reached from any
+test would otherwise rewrite the authorized_chats.json next to bot.py, and the
+grants loaded from that file at import would leak into every test. One autouse
+fixture points the store into the test's temp folder and empties the granted
+set (a test that needs a granted chat calls `isolate_auth` again with its own
+`dynamic`):
+
+    @pytest.fixture(autouse=True)
+    def _isolated_auth(monkeypatch, tmp_path):
+        import bot
+        tg_testing.isolate_auth(monkeypatch, bot.AUTH, tmp_path, dynamic=())
+
 A blocked call surfaces as the real offline error; a test that let one through
 is reported as an ERROR at teardown ("test attempted real network I/O: ...").
 The guards' verdicts come at teardown, so a suite proves them from outside:
@@ -78,19 +112,22 @@ network and hard-exit verdicts.
 """
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
 import requests
+from requests.structures import CaseInsensitiveDict
 
 from tg_common.log_redact import make_redactor
 
@@ -128,17 +165,20 @@ class FakeResponse:
     `json()` (the `payload` - a successful sendMessage by default - raised
     when it is an exception; `json_error` raises the requests JSONDecodeError a non-JSON
     body gives), `text` / `content` for the callers that read an error body,
+    `headers` (read in any letter case, as those of a real reply),
     `raise_for_status` with the HTTPError of a 4xx / 5xx carrying the reply,
-    and the context-manager protocol of a streamed download."""
+    and the streamed side of a download: the context-manager protocol and
+    `iter_content`, which hands `content` out in chunks."""
 
     def __init__(self, status: int = 200, payload=None, text: str = "", *,
-                 content: bytes | None = None, json_error: bool = False):
+                 content: bytes | None = None, json_error: bool = False,
+                 headers: Mapping[str, str] | None = None):
         self.status_code = status
         self._payload = {"ok": True, "result": {"message_id": 1}} if payload is None else payload
         self._json_error = json_error
         self.text = text
         self.content = text.encode("utf-8") if content is None else content
-        self.headers: dict = {}
+        self.headers: CaseInsensitiveDict = CaseInsensitiveDict(headers or {})
         self.encoding = "utf-8"
 
     def json(self):
@@ -152,11 +192,37 @@ class FakeResponse:
         if self.status_code >= 400:
             raise requests.HTTPError(f"HTTP {self.status_code}", response=self)
 
+    def iter_content(self, chunk_size: int | None = None) -> Iterator[bytes]:
+        """`content` in chunks of `chunk_size` bytes - the whole of it at once
+        when no size is given; an empty body yields nothing."""
+        size = chunk_size if chunk_size and chunk_size > 0 else len(self.content)
+        for start in range(0, len(self.content), size or 1):
+            yield self.content[start:start + size]
+
     def __enter__(self):
         return self
 
     def __exit__(self, *exc_info):
         return False
+
+
+def bot_api_error(description: str, *, status: int = 400,
+                  parameters: Mapping | None = None) -> requests.HTTPError:
+    """The HTTPError of a call the Bot API refused - what the transport raises
+    on a 4xx (or on a 5xx once its retries are spent) - for a fake `tg` that
+    must fail the same way. The error carries the reply as a FakeResponse with
+    the API's own body `{"ok": false, "error_code": status, "description":
+    description}` (plus `parameters` when given: `{"retry_after": 5}` of a
+    429); `response.text` and `response.json()` hold that one body, so code
+    that reads the refusal either way sees the same thing. As with `requests`,
+    the description stands in the body only: `str(e)` is the status line."""
+    if status < 400:
+        raise ValueError(f"bot_api_error: status {status!r} is not an error (4xx or 5xx)")
+    body: dict = {"ok": False, "error_code": status, "description": description}
+    if parameters is not None:
+        body["parameters"] = dict(parameters)
+    reply = FakeResponse(status, body, json.dumps(body, ensure_ascii=False))
+    return requests.HTTPError(f"HTTP {status}", response=reply)
 
 
 class FakeSession:
@@ -331,9 +397,37 @@ def acks(sent: list) -> list[dict]:
     return [kw for m, kw in sent if m == "answerCallbackQuery"]
 
 
+def ack_texts(sent: list) -> list[str]:
+    """The toasts of the recorded answerCallbackQuery calls: the `text` of
+    each, "" for an answer that showed none."""
+    return [kw.get("text", "") for kw in acks(sent)]
+
+
 def submitted(pool: DummyPool) -> list[str]:
     """The names of the functions submitted to a DummyPool, in order."""
     return [name for name, _, _ in pool.submits]
+
+
+def kb_buttons(markup) -> list[dict]:
+    """The buttons of an inline keyboard as one flat list, row by row. `markup`
+    is a `reply_markup` as the bot sent it: the dict, the JSON string a
+    multipart upload carries, or None. A markup without `inline_keyboard` (a
+    reply keyboard, a keyboard removal) has no such buttons."""
+    if isinstance(markup, str):
+        markup = json.loads(markup)
+    rows = markup.get("inline_keyboard") if isinstance(markup, dict) else None
+    return [button for row in rows or () for button in row]
+
+
+def kb_callbacks(markup) -> list[str]:
+    """The `callback_data` of the inline buttons of `markup`, in order; a
+    button that carries none (a URL button) is left out."""
+    return [button["callback_data"] for button in kb_buttons(markup) if "callback_data" in button]
+
+
+def kb_texts(markup) -> list[str]:
+    """The labels of the inline buttons of `markup`, in order."""
+    return [button.get("text", "") for button in kb_buttons(markup)]
 
 
 # ---------------------------------------------------------------- update builders
@@ -365,6 +459,140 @@ def msg_update(chat_id, text, msg_id=1, *, chat_type="private", first_name="T",
         msg["from"] = {"id": chat_id, "first_name": first_name, **(from_extra or {})}
     msg["text"] = text
     return {"message": msg} if wrap else msg
+
+
+# ---------------------------------------------------------------- overlap probe
+
+class OverlapProbe:
+    """Do two calls ever run the guarded step at the same time? The answer
+    without a sleep in the test.
+
+    A test of a lock used to widen the race with a short sleep inside the
+    guarded step and start two threads; on a loaded runner the first thread is
+    through before the second starts, and the test stays green with the lock
+    removed. Here the order rests on events: put `enter()` into the stub of the
+    guarded step and hand the calls to `run()`.
+
+        probe = OverlapProbe()
+        monkeypatch.setattr(source, "register", lambda *a, **k: probe.enter() or (True, "OK"))
+        probe.run(lambda: submit(100), lambda: submit(200))
+        assert probe.max_inside == 1
+
+    `run(*calls)` runs each call in a thread of its own: the first one alone,
+    the others once it is inside the step (or has returned without reaching
+    it). The first call to enter stays inside until another one enters - an
+    overlap, reported at once - or until `settle` seconds have passed since
+    the last of the other calls began to run: by then a call that is not held
+    by the guard would have arrived. The clock starts when the other threads
+    actually run, so a runner that is slow to start a thread takes nothing
+    from it; `settle` only has to cover the way from the start of a call to
+    the guarded step. The first call leaves at once when every other call has
+    returned, since nobody is left to overlap with. So a guarded step costs
+    the test `settle` seconds and an unguarded one costs nothing. `run`
+    returns the calls' results in the order given and re-raises the first
+    error a call raised; calls still running after `timeout` seconds fail the
+    test (AssertionError).
+
+    `max_inside` is the most calls seen inside the step at once: 1 - they went
+    one at a time, 2 or more - they overlapped, 0 - no call reached the step.
+    `enter()` works without `run()` as well, for a test that starts its own
+    threads: the first caller then waits `settle` seconds from its own entry.
+    Make a new probe for each measurement."""
+
+    def __init__(self, *, settle: float = 1.0, timeout: float = 30.0):
+        self.settle = settle
+        self.timeout = timeout
+        self.max_inside = 0
+        self._cond = threading.Condition()
+        self._inside = 0
+        self._entries = 0                          # entries into the step in this round
+        self._calls = 0                            # calls of this run()
+        self._begun = 0                            # ... how many of them have begun to run
+        self._last_begun = 0.0                     # ... and when the latest one did
+        self._returned = 0                         # ... how many of them are over
+        self._driven = False                       # a run() is in charge of the starts
+        self._abandoned = False                    # run() gave up: nobody is held any longer
+
+    def enter(self) -> None:
+        """Mark the calling thread as inside the guarded step; the first caller
+        is held there until a second one enters or the settle time is over."""
+        with self._cond:
+            self._inside += 1
+            self._entries += 1
+            self.max_inside = max(self.max_inside, self._inside)
+            self._cond.notify_all()
+            try:
+                if self._entries == 1:
+                    self._hold(time.monotonic())
+            finally:
+                self._inside -= 1
+
+    def _hold(self, entered: float) -> None:
+        # Called with the condition held; the wait lets the other threads in.
+        while self._entries < 2 and not self._abandoned:
+            if self._driven and self._begun < self._calls:
+                leave_at = entered + self.timeout       # some of the other calls are yet to begin
+            elif self._driven and self._returned >= self._calls - 1:
+                return                                  # every other call is over: nobody to wait for
+            else:
+                leave_at = (self._last_begun if self._driven else entered) + self.settle
+            remaining = leave_at - time.monotonic()
+            if remaining <= 0:
+                return
+            self._cond.wait(remaining)
+
+    def run(self, *calls: Callable[[], object]) -> list:
+        """Run `calls` (two or more), the second and later ones once the first
+        is inside the step; see the class docstring."""
+        if len(calls) < 2:
+            raise ValueError("OverlapProbe.run needs at least two calls: one has nothing to overlap with")
+        results: list = [None] * len(calls)
+        errors: list[BaseException | None] = [None] * len(calls)
+
+        def runner(index: int, call: Callable[[], object]) -> None:
+            with self._cond:
+                self._begun += 1
+                self._last_begun = time.monotonic()
+                self._cond.notify_all()
+            try:
+                results[index] = call()
+            except BaseException as error:     # a pytest.fail() in a stub must reach the test too
+                errors[index] = error
+            finally:
+                with self._cond:
+                    self._returned += 1
+                    self._cond.notify_all()
+
+        threads = [threading.Thread(target=runner, args=(index, call), daemon=True,
+                                    name=f"overlap-probe-call-{index + 1}")
+                   for index, call in enumerate(calls)]
+        deadline = time.monotonic() + self.timeout
+        with self._cond:
+            self._entries = self._begun = self._returned = 0
+            self._calls = len(calls)
+            self._driven, self._abandoned = True, False
+        threads[0].start()
+        with self._cond:
+            self._cond.wait_for(lambda: self._entries or self._returned,
+                                timeout=max(0.0, deadline - time.monotonic()))
+        for thread in threads[1:]:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        stuck = [str(index + 1) for index, thread in enumerate(threads) if thread.is_alive()]
+        with self._cond:
+            self._driven = False
+            if stuck:
+                self._abandoned = True
+                self._cond.notify_all()
+        if stuck:
+            raise AssertionError(
+                f"OverlapProbe: {len(stuck)} of {len(calls)} calls still running after "
+                f"{self.timeout:g} s (call {', '.join(stuck)}): a deadlock, or a step that never returns")
+        for error in errors:
+            if error is not None:
+                raise error
+        return results
 
 
 # ----------------------------------------------------------------- suite guards

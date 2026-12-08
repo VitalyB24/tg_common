@@ -5,8 +5,10 @@ The bots keep small state files - preferences, caches, queues - as JSON. The
 loader treats a missing file as the normal first start, and a file it cannot
 read (corrupt, wrong type, permission) as "start from the default" with a log
 line; the saver is tg_util.atomic_write_json (temp file, fsync, os.replace),
-so a crash mid-write never leaves a truncated file. JsonStore wraps one file
-with a lock and a lazily loaded cache:
+so a crash mid-write never leaves a truncated file. On Windows both sides wait
+out a file that another process holds for a moment (a PermissionError retried
+for up to 0.62 s) before the read falls back or the save fails. JsonStore
+wraps one file with a lock and a lazily loaded cache:
 
     prefs = JsonStore(PREFS_FILE, dict, expect=dict, log=log)
     prefs.load()["model"]          # the cached object, loaded on first use
@@ -20,7 +22,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from tg_common.tg_util import atomic_write_json
+from tg_common.tg_util import _retry_held_file, atomic_write_json
 
 
 def _say(log, level: str | None, msg: str, *args) -> None:
@@ -33,9 +35,11 @@ def load_json(path, default, *, expect: type | tuple[type, ...] | None = None, l
     """Read `path` as JSON. A missing file gives a copy of `default` silently;
     an unreadable, corrupt or wrong-type file (when `expect` is given) gives
     the copy too, logged at `level` (None keeps it silent). A leading BOM is
-    tolerated."""
+    tolerated. On Windows a read refused with PermissionError (another process
+    holds the file for a moment) is retried after 20, 40, 80, 160 and 320 ms
+    before it counts as unreadable."""
     try:
-        text = Path(path).read_text(encoding="utf-8-sig")
+        text = _retry_held_file(lambda: Path(path).read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return copy.deepcopy(default)
     except Exception as e:

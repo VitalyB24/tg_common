@@ -23,6 +23,14 @@ Typical usage in handle_message:
             log.warning("Denied chat_id=%s text=%r", chat_id, logged)
         return
 
+The prefix mask above covers the exact command only. The right code typed any
+other way - bare, as "auth <code>" or "/Auth <code>", inside a sentence, or
+carried by the repr of a whole update in another log line - is masked by
+value: give the bot's redactor log_redact.mask_value as its `extra`, and
+every log record is scrubbed of the code as typed and as %r spells it:
+
+    _redact = make_redactor(TG_TOKEN, extra=mask_value(lambda: AUTH_CODE))
+
 And in handle_callback (callbacks never carry /auth):
 
     if not AUTH.is_authorized(chat_id):
@@ -38,7 +46,7 @@ import threading
 import time
 from pathlib import Path
 
-from .tg_util import atomic_write_json
+from .tg_util import _retry_held_file, atomic_write_json
 
 log = logging.getLogger("tg-auth")
 
@@ -68,7 +76,11 @@ class TgAuth:
         if not self.store_path.exists():
             return set()
         try:
-            data = json.loads(self.store_path.read_text(encoding="utf-8"))
+            # On Windows another process may hold the file for a moment. Wait it
+            # out: a start that read nothing holds an empty set, and the next
+            # /auth would save the store without the grants given before.
+            text = _retry_held_file(lambda: self.store_path.read_text(encoding="utf-8"))
+            data = json.loads(text)
             raw = data.get("chat_ids", [])
         except Exception as e:
             log.warning("auth-store load failed (%s): %s", self.store_path, e)

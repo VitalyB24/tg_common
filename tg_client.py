@@ -2,10 +2,13 @@
 
 Several bots carry a byte-identical Bot-API call layer: a JSON ``tg()`` POST with
 a 2-attempt transient-retry policy, a thin ``send_message``, an ``edit_message``
-with a not-modified→None / not-found→send fallback, ``answer_callback``, the
+with a not-modified→None / not-found→send fallback, ``delete_message`` (is the
+message gone: deleted now or absent already), ``answer_callback``, the
 best-effort ``send_chat_action`` and ``resolve_chat_name`` (the first name,
 last name and @username of a user, the title of a group). ``TgClient`` is that
-layer, extracted once.
+layer, extracted once. ``error_description`` reads the Bot API's own
+description of a refused call out of the error the client raised — the one
+place that knows where a reply keeps it.
 
 What is shared is the MECHANISM — the POST, the HTTP timeout, the transient
 retries, the wait on a 429, the non-JSON body — and every consumer sets it
@@ -67,6 +70,40 @@ _BACKOFFS = ("fixed", "exponential")
 # answerCallbackQuery.text takes 0-200 characters (Bot API): a longer toast is a
 # 400 the method would swallow, leaving the button spinning on the user's side.
 _ACK_TEXT_LIMIT = 200
+
+# deleteMessage on a message that is no longer there: nothing is left to delete.
+_DELETE_GONE = "message to delete not found"
+
+
+def error_description(e: BaseException) -> str:
+    """The Bot API's own description of a refused call, out of the error the
+    client raised for it (the HTTPError of a 4xx carries the reply): the
+    ``description`` of the reply's JSON body, else the raw body text, else
+    ``""``. An error without a reply — a network failure, a bug — has none.
+    Never raises, so a handler can look for a marker in it without a guard:
+    ``if "chat not found" in error_description(e): ...``."""
+    reply = getattr(e, "response", None)
+    if reply is None:
+        return ""
+    try:
+        body = reply.json()
+        if isinstance(body, dict) and body.get("description"):
+            return str(body["description"])
+    except Exception:
+        pass
+    try:
+        return str(reply.text or "")
+    except Exception:
+        return ""
+
+
+def _markup_rows(reply_markup: Any) -> int:
+    """The inline-keyboard rows of a ``reply_markup``, 0 when it has none: a
+    figure for a log line, so whatever the caller passed it never raises."""
+    try:
+        return len(reply_markup.get("inline_keyboard") or ())
+    except Exception:
+        return 0
 
 
 @dataclass(frozen=True)
@@ -277,7 +314,10 @@ class TgClient:
                      retries: int | None = None) -> dict | None:
         """editMessageText with graceful handling: a benign "not modified" → None;
         a gone/uneditable target → fall back to a fresh send_message (so the content
-        still lands); any other HTTPError → warn + None. ``http_timeout`` /
+        still lands); any other HTTPError → warn + None (the warning carries the
+        API's description and the size of the edit: ``text-len``, the length of
+        ``text`` as given, and ``markup-rows``, the rows of its inline keyboard).
+        The refusal is read through ``error_description``. ``http_timeout`` /
         ``retries`` apply to the edit AND the fallback send (a consumer that
         passes them must accept them in its ``send_message`` wrapper)."""
         b = self._bot_ref()
@@ -290,11 +330,7 @@ class TgClient:
         try:
             return b.tg("editMessageText", **payload, **knobs)
         except requests.HTTPError as e:
-            body = ""
-            try:
-                body = e.response.text if e.response is not None else ""
-            except Exception:
-                pass
+            body = error_description(e)
             if "message is not modified" in body:
                 return None
             if ("message to edit not found" in body
@@ -305,12 +341,40 @@ class TgClient:
                 except Exception:
                     b.log.exception("edit fallback send failed")
                     return None
-            b.log.warning("editMessageText HTTPError: %s body=%s",
-                          b._redact(str(e)), body[:300])
+            b.log.warning("editMessageText HTTPError: %s body=%s text-len=%d markup-rows=%s",
+                          b._redact(str(e)), body[:300], len(text), _markup_rows(reply_markup))
             return None
         except Exception:
             b.log.exception("editMessageText unexpected error")
             return None
+
+    def delete_message(self, chat_id: int, msg_id: int) -> bool:
+        """deleteMessage, best-effort: is the message gone? True when this call
+        deleted it or it was absent already ("message to delete not found" -
+        nothing is left to delete). False, with a WARNING, when Telegram refuses
+        (a bot may delete its own message for 48 hours only, anybody else's
+        only as an admin) or the call fails; never raises. Both reply paths are
+        read: the HTTPError of a raising client and the ``ok=false`` body of a
+        client with ``raise_on_status=False``."""
+        b = self._bot_ref()
+        try:
+            reply = b.tg("deleteMessage", chat_id=chat_id, message_id=msg_id)
+        except Exception as e:
+            why = error_description(e)
+            if _DELETE_GONE in why:
+                return True
+            why = why or str(e)
+        else:
+            if isinstance(reply, dict):
+                if reply.get("ok"):
+                    return True
+                why = str(reply.get("description") or reply)
+                if _DELETE_GONE in why:
+                    return True
+            else:
+                why = f"unexpected reply {reply!r}"
+        b.log.warning("deleteMessage failed msg=%s: %.300s", msg_id, b._redact(why))
+        return False
 
     def answer_callback(self, cb_id: str, text: str = "") -> None:
         """answerCallbackQuery, best-effort: a failure is logged and never raised

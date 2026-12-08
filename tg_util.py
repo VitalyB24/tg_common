@@ -19,7 +19,10 @@ its own, `send_long` sends the chunks with the keyboard on the last one,
 Also here: the small text helpers the bots kept re-typing - the ━ separator,
 HTML escaping with a None policy, the ▰▱ fill bar, the emoji-prefix strip for
 reply-keyboard labels, Russian plurals, DD.MM.YYYY dates and the Russian
-weekday / month tables in the forms the bots use.
+weekday / month tables in the forms the bots use - and the atomic file
+writers `atomic_write_text` / `atomic_write_json` (temp file, fsync,
+os.replace; on Windows a replace refused while another process holds the file
+is retried for a moment).
 """
 from __future__ import annotations
 
@@ -29,9 +32,18 @@ import os
 import json
 import re
 import secrets
+import time
 
 # 15 × U+2501: the section separator the bots draw between panel blocks.
 SEP = "━━━━━━━━━━━━━━━"
+
+# Windows refuses to replace or to open a file while another process holds it
+# without sharing - an antivirus scan, the search indexer, a backup agent - and
+# the holder lets go a few milliseconds later: a PermissionError that a short
+# wait cures. Elsewhere a PermissionError is about access rights, and no wait
+# helps.
+_WINDOWS = os.name == "nt"
+_HELD_FILE_PAUSES = (0.02, 0.04, 0.08, 0.16, 0.32)   # seconds before attempts 2-6
 
 RU_WEEKDAYS_SHORT = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 RU_WEEKDAYS_FULL = ("понедельник", "вторник", "среда", "четверг", "пятница",
@@ -126,19 +138,35 @@ def fmt_date_ru(iso, *, empty: str = "—") -> str:
         return iso
 
 
-def atomic_write_json(path: str, obj, *, indent: int | None = 2, ensure_ascii: bool = False) -> None:
-    """Write JSON to `path` atomically: serialise to a temp file in the same
-    directory, then os.replace() it over the target. Prevents a truncated/corrupt
-    file if the process dies mid-write. `indent` / `ensure_ascii` go to json.dump,
-    so a store that keeps a compact or ASCII-only file stays byte-identical."""
+def _retry_held_file(action):
+    """Run `action()` and return its result. On Windows a PermissionError - the
+    file is held by another process for a moment - is retried after each pause
+    of _HELD_FILE_PAUSES (six attempts, 0.62 s of waiting in all), and the error
+    of the last attempt is raised as it is. Any other error, and any error on
+    another platform, is raised at once."""
+    if _WINDOWS:
+        for pause in _HELD_FILE_PAUSES:
+            try:
+                return action()
+            except PermissionError:
+                time.sleep(pause)
+    return action()
+
+
+def _atomic_write(path, fill, *, encoding: str, newline: str | None) -> None:
+    """What both atomic writers do: `fill(f)` writes into a temp file in the
+    directory of `path` (text mode, `encoding` / `newline` as for open()), the
+    file is flushed and fsynced, then os.replace()d over the target - the
+    replace retried while Windows reports the file as held. On an error the
+    temp file is removed and the error raised; the target is not touched."""
     d = os.path.dirname(os.path.abspath(path)) or "."
     tmp = os.path.join(d, f".{os.path.basename(path)}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=ensure_ascii, indent=indent)
+        with open(tmp, "w", encoding=encoding, newline=newline) as f:
+            fill(f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _retry_held_file(lambda: os.replace(tmp, path))
     except Exception:
         try:
             if os.path.exists(tmp):
@@ -146,6 +174,32 @@ def atomic_write_json(path: str, obj, *, indent: int | None = 2, ensure_ascii: b
         except OSError:
             pass
         raise
+
+
+def atomic_write_text(path, text: str, *, encoding: str = "utf-8", newline: str | None = None) -> None:
+    """Write `text` to `path` atomically: into a temp file in the same
+    directory (flushed and fsynced), then os.replace() it over the target, so
+    a process that dies mid-write leaves the old file whole instead of a
+    truncated one. `encoding` and `newline` go to open(): with the default
+    `newline=None` a "\\n" is written as the platform's line end, `""` or
+    `"\\n"` keeps the text as given.
+
+    On Windows a replace refused with PermissionError (another process holds
+    the target for a moment) is retried after 20, 40, 80, 160 and 320 ms.
+    After the last attempt, and at once on any other error, the temp file is
+    removed and the error raised."""
+    _atomic_write(path, lambda f: f.write(text), encoding=encoding, newline=newline)
+
+
+def atomic_write_json(path: str, obj, *, indent: int | None = 2, ensure_ascii: bool = False) -> None:
+    """Write JSON to `path` atomically, the way atomic_write_text writes text:
+    serialise into a temp file in the same directory, then os.replace() it
+    over the target (retried on Windows while another process holds the file).
+    Prevents a truncated/corrupt file if the process dies mid-write. `indent` /
+    `ensure_ascii` go to json.dump, so a store that keeps a compact or
+    ASCII-only file stays byte-identical."""
+    _atomic_write(path, lambda f: json.dump(obj, f, ensure_ascii=ensure_ascii, indent=indent),
+                  encoding="utf-8", newline=None)
 
 
 def callback_message_or_ack(cb, ack) -> dict | None:

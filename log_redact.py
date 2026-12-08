@@ -15,7 +15,11 @@ handlers are configured::
     from tg_logredact import install_redaction            # thin per-bot shim
     _redact = install_redaction(fmt=LOG_FMT, token=TG_TOKEN)              # token only
     _redact = install_redaction(fmt=LOG_FMT, token=TG_TOKEN, extra=redact_secrets)
+    _redact = install_redaction(fmt=LOG_FMT, token=TG_TOKEN,              # + the /auth code
+                                extra=mask_value(lambda: AUTH_CODE))
 
+``mask_value`` builds such an ``extra`` for one secret known by value (the
+/auth code): it masks the value as typed and as ``%r`` spells it.
 ``install_redaction`` returns the composed ``redact(s) -> str`` so existing
 per-call-site ``_redact(...)`` uses keep working from one source. It is idempotent
 and safe to call again — every call RE-installs the redacting formatter, so a
@@ -85,6 +89,35 @@ def make_redactor(token: str | None = None,
                                 "callable)", type(e).__name__)
         return text
     return redact
+
+
+def mask_value(get_value: Callable[[], object], *, mask: str = "***") -> Callable[[str], str]:
+    """Return ``scrub(text) -> str`` that masks one secret value - the bot's
+    /auth code - wherever it stands in a log line. A handler's ``"/auth ***"``
+    prefix mask covers the exact command only; a code typed any other way
+    (bare, ``auth <code>``, inside a sentence, in the repr of a whole update,
+    in a traceback) is caught here by value: as typed and in both spellings
+    ``%r`` gives a string - with a quote of the value left as it is and with
+    it escaped. Plug it into the redactor::
+
+        _redact = make_redactor(TG_TOKEN, extra=mask_value(lambda: AUTH_CODE))
+
+    ``get_value`` is called on every use, so a value that is bound, patched or
+    rotated later is honoured; its result is taken as text and stripped, and an
+    empty one masks nothing. An error raised by ``get_value`` is not caught
+    here: under ``make_redactor`` it degrades to the base masking with one
+    warning, like any raising ``extra``."""
+    def scrub(text: str) -> str:
+        value = str(get_value() or "").strip()
+        if not value:
+            return text
+        # repr() of the value alone and repr() of a text that holds both kinds
+        # of quote: the two ways %r can spell the characters of the value.
+        spellings = {value, repr(value)[1:-1], repr("\"'" + value)[4:-1]}
+        for spelling in sorted(spellings, key=len, reverse=True):
+            text = text.replace(spelling, mask)
+        return text
+    return scrub
 
 
 class RedactingFormatter(logging.Formatter):

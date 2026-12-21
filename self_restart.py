@@ -34,8 +34,8 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
-_ARG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
-_ARG_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_ARG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*\Z")
+_ARG_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
 
 
 def deploy_script(name: str) -> str:
@@ -52,6 +52,10 @@ def build_self_restart_ps_cmd(ps1_path, notify_chat_id, *,
     Raises ValueError if `notify_chat_id` isn't numeric or if `ps1_path`
     contains a quote — either would silently produce a command with PS parse
     errors, and the restart would never fire.
+
+    The spawned powershell runs -NonInteractive: a script that would prompt (a
+    missing mandatory parameter, say) fails at once instead of waiting for input
+    in a hidden window forever.
 
     emit_return_value=True appends a tail that surfaces the
     WMI Create ReturnValue (0 = ok) on stdout AND as the exit code, so a
@@ -78,7 +82,7 @@ def build_self_restart_ps_cmd(ps1_path, notify_chat_id, *,
         tail += f" -{name} {value}"
     create = (
         "([wmiclass]'Win32_Process').Create("
-        "'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
+        "'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden "
         f'-File \"{ps1_path}\" -NotifyChatId {nid}{tail}\')'
     )
     if emit_return_value:
@@ -126,7 +130,7 @@ def consume_restart_marker(marker_path):
 def trigger_self_restart(ps1_path, notify_chat_id, *, log, redact=str,
                          emit_return_value: bool = False,
                          extra_args: Mapping[str, object] | None = None,
-                         timeout: float = 15):
+                         timeout: float = 15, check: bool = False):
     """Spawn the detached self-restart script (Windows) and log the outcome.
 
     Returns the launcher's ``CompletedProcess`` — the restart itself is
@@ -135,9 +139,17 @@ def trigger_self_restart(ps1_path, notify_chat_id, *, log, redact=str,
     a warning carrying the launcher's stderr/stdout (truncated); the bots'
     wrappers turn this into their own contract (a bool, or the process).
     ``ValueError`` from the command builder (bad chat id / path / extra args)
-    propagates: a tainted command must never be spawned."""
+    propagates: a tainted command must never be spawned.
+
+    check=True makes a refused launch an exception instead of an answer the
+    caller has to read: the command is built with emit_return_value=True (so
+    the return code carries the WMI Create ReturnValue), and a launcher that
+    could not be run, timed out, gave no return code or returned non-zero
+    raises RuntimeError after the same log line. A wrapper that passes it can
+    go into AdminMenu(restart_fn=...) as it is: the menu reports the exception
+    to the owner."""
     ps_cmd = build_self_restart_ps_cmd(ps1_path, notify_chat_id,
-                                       emit_return_value=emit_return_value,
+                                       emit_return_value=emit_return_value or check,
                                        extra_args=extra_args)
     try:
         # powershell.exe writes a pipe in the OEM code page; text=True would decode
@@ -154,6 +166,8 @@ def trigger_self_restart(ps1_path, notify_chat_id, *, log, redact=str,
             # name alone carries no secret.
             shown = f"<{type(e).__name__}>"
         log.error("self-restart spawn exception: %s", shown, exc_info=True)
+        if check:
+            raise RuntimeError(f"self-restart launcher could not be run: {shown}") from e
         return None
     rc = getattr(res, "returncode", None)
     if rc is None:
@@ -165,4 +179,6 @@ def trigger_self_restart(ps1_path, notify_chat_id, *, log, redact=str,
                     rc, (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()[:300])
     else:
         log.info("self-restart spawn ok")
+    if check and rc != 0:
+        raise RuntimeError(f"self-restart was not started: launcher return code {rc}")
     return res

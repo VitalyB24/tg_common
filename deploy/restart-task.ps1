@@ -111,10 +111,12 @@ foreach ($n in $names) {
     $task = Get-ScheduledTask -TaskName $e.task -ErrorAction SilentlyContinue
     if (-not $task) { Log ('ABORT: task ' + $e.task + ' not found - not killing anything'); continue }
     Wait-BotIdle $e $BusyWaitSeconds ${function:Log}
+    # Taken before the stop: afterwards the children of a pythonw-launched bot have no live parent to be found by.
+    $kids = @(Get-BotChildren $e)
     Log 'stopping task'
     Stop-ScheduledTask -TaskName $e.task -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
-    Stop-BotProcs $e ${function:Log}
+    Stop-BotProcs $e ${function:Log} $kids
     if ($Redock -and $e.redock -eq 'fingerprint') { Reset-KeyboardFingerprints $e ${function:Log} }
     Start-Sleep -Seconds 1
     Log 'starting task'

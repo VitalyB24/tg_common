@@ -39,9 +39,9 @@ foreach ($n in @($e.env_sync)) {
     $machVal = [Environment]::GetEnvironmentVariable($n, 'Machine')
     if ($machVal -ne $userVal) {
         [Environment]::SetEnvironmentVariable($n, $userVal, 'Machine')
-        if ($n -match 'TOKEN|CODE|KEY|PASS') { $shown = $userVal.Substring(0, [Math]::Min(6, $userVal.Length)) + '...' }
-        else { $shown = $userVal }
-        Write-Host "  set Machine $n = $shown"
+        # The value itself is never printed, whatever the name: a short code would
+        # show whole, and a secret is not always called TOKEN, CODE, KEY or PASS.
+        Write-Host ("  set Machine $n (" + $userVal.Length + " chars)")
     } else {
         Write-Host "  Machine $n already current"
     }
@@ -67,19 +67,23 @@ if ($e.launcher -and $e.launcher.type -eq 'cmd') {
     $argument = '"' + $botPy + '"'
 }
 
+# Taken before the task is removed: afterwards the children of a pythonw-launched bot have no live parent to be found by.
+$kids = @(Get-BotChildren $e)
 try {
     Unregister-ScheduledTask -TaskName $e.task -Confirm:$false -ErrorAction Stop
     Write-Host 'Old task removed.'
 } catch {
     Write-Host 'No previous task.'
 }
-Stop-BotProcs $e { param($msg) Write-Host $msg }
+Stop-BotProcs $e { param($msg) Write-Host $msg } $kids
 
 $action = New-ScheduledTaskAction -Execute $exe -Argument $argument -WorkingDirectory $e.dir
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+# On battery power (a laptop, or a UPS the system shows as a battery) the scheduler's
+# defaults refuse to start a task and stop a running one; the bot must do neither.
 $settings = New-ScheduledTaskSettingsSet `
-    -StartWhenAvailable `
+    -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) `
     -ExecutionTimeLimit (New-TimeSpan -Days 3650) `
     -MultipleInstances IgnoreNew

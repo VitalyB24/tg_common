@@ -31,6 +31,14 @@ BASELINE = "#c3c2b7"     # x baseline
 GRID = "#e1e0d9"         # hairline gridlines
 
 
+def _label(value: float) -> str:
+    """The number written on a bar: as short as ``%g`` makes it, but never in
+    exponent form - a total of a million reads 1 234 568, not 1.23457e+06
+    (a whole number, its thousands set apart by a space)."""
+    text = f"{value:g}"
+    return f"{value:,.0f}".replace(",", " ") if "e" in text else text
+
+
 def bar(labels: list[str], values: list[float], title: str,
         subtitle: str = "", *, color: str = SERIES1) -> bytes:
     """Vertical single-series bar chart -> PNG bytes (in memory).
@@ -65,7 +73,7 @@ def bar(labels: list[str], values: list[float], title: str,
         marked = {max(range(n), key=lambda i: values[i]), n - 1}
         pad = max(values) * 0.02 if max(values) > 0 else 0.5
         for i in marked:
-            ax.annotate(f"{values[i]:g}", (i, values[i] + pad),
+            ax.annotate(_label(values[i]), (i, values[i] + pad),
                         ha="center", va="bottom", fontsize=11, color=INK2,
                         zorder=4)
 

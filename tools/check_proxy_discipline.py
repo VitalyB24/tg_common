@@ -38,7 +38,8 @@ file is also a CLI, as a module (``python -m tg_common.tools.check_proxy_discipl
 Exit codes: 0 - clean; 1 - violations (listed per file / function / name), or - under
 ``--strict`` (``run(..., strict=True)``) - a flat-layout module skipped for its star import:
 such a module's bare globals pass unseen, and the switch makes that skip a failure instead
-of a note.
+of a note; 2 - nothing to check: the package layout found no controller module (a wrong
+package folder or pattern list must not read as a pass), or a wrong command line.
 """
 from __future__ import annotations
 
@@ -67,7 +68,9 @@ def _module_bindings(tree: ast.Module) -> set[str]:
     """Names actually BOUND at the module's top level. symtable's module table
     is not usable for this: a ``global X`` inside a function adds X to the
     module table even when nothing at the top level ever binds it - exactly
-    the miss this checker exists to catch."""
+    the miss this checker exists to catch. The body of an ``if`` that never
+    runs (``if TYPE_CHECKING:``, a constant false) binds nothing: a name kept
+    for the type checker alone is a NameError when the function runs."""
     names: set[str] = set()
 
     def bind_target(t):
@@ -79,8 +82,28 @@ def _module_bindings(tree: ast.Module) -> set[str]:
         elif isinstance(t, ast.Starred):
             bind_target(t.value)
 
+    def never_runs(test):
+        # ``if TYPE_CHECKING:`` (bare or as ``typing.TYPE_CHECKING``) and
+        # ``if False:`` - a body kept for the type checker, never executed.
+        if isinstance(test, ast.Constant):
+            return not test.value
+        return (test.id if isinstance(test, ast.Name)
+                else getattr(test, "attr", None)) == "TYPE_CHECKING"
+
+    def bind_walrus(node):
+        # ``NAME := value`` binds in the scope that evaluates the expression:
+        # follow the expressions of a statement, not its nested statements
+        # (scan visits them itself) and not the scope a lambda opens.
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.stmt, ast.Lambda)):
+                continue
+            if isinstance(child, ast.NamedExpr):
+                names.add(child.target.id)
+            bind_walrus(child)
+
     def scan(body):
         for node in body:
+            bind_walrus(node)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
                                  ast.ClassDef)):
                 names.add(node.name)
@@ -95,12 +118,23 @@ def _module_bindings(tree: ast.Module) -> set[str]:
             elif isinstance(node, ast.ImportFrom):
                 for a in node.names:
                     names.add(a.asname or a.name)
-            elif isinstance(node, (ast.If, ast.Try)):
-                scan(node.body)
+            elif isinstance(node, (ast.If, ast.Try, ast.TryStar)):
+                if not (isinstance(node, ast.If) and never_runs(node.test)):
+                    scan(node.body)
                 for h in getattr(node, "handlers", []):
                     scan(h.body)
                 scan(node.orelse)
                 scan(getattr(node, "finalbody", []))
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    for p in ast.walk(case.pattern):
+                        if isinstance(p, (ast.MatchAs, ast.MatchStar)) and p.name:
+                            names.add(p.name)
+                        elif isinstance(p, ast.MatchMapping) and p.rest:
+                            names.add(p.rest)
+                    scan(case.body)
+            elif isinstance(node, ast.TypeAlias):
+                names.add(node.name.id)
             elif isinstance(node, (ast.For, ast.While)):
                 if isinstance(node, ast.For):
                     bind_target(node.target)
@@ -256,16 +290,19 @@ def run(root: Path, files: list[Path], *, layout: str, hint: str,
         out: Callable[[str], object] = print, strict: bool = False) -> int:
     """Check ``files`` (paths under ``root``), print one line per violation
     and the summary line through ``out``, and return the exit code: 0 clean,
-    1 with violations. ``layout`` picks the flat or the package conventions
-    (the star-import skip and its count are the flat layout's; an empty
-    package set is a skip, not a failure); ``hint`` ends every violation line.
-    With ``strict`` a flat-layout skip is a failure too: the summary line is
-    followed by its own line and the exit code is 1."""
+    1 with violations, 2 with nothing to check. ``layout`` picks the flat or
+    the package conventions (the star-import skip and its count are the flat
+    layout's; an empty package set is a failure with its own line and exit
+    code 2 - a wrong package folder or pattern list must not pass as clean);
+    ``hint`` ends every violation line. With ``strict`` a flat-layout skip is
+    a failure too: the summary line is followed by its own line and the exit
+    code is 1."""
     if layout not in LAYOUTS:
         raise ValueError(f"layout must be one of {LAYOUTS}, not {layout!r}")
     if layout == "package" and not files:
-        out("check_proxy_discipline: no controller modules yet - skip")
-        return 0
+        out("check_proxy_discipline: no controller modules found - nothing was checked "
+            "(a wrong package folder or pattern list?)")
+        return 2
     failures = skipped = scanned = 0
     for f in files:
         result = check_file(f, skip_star_imports=(layout == "flat"))

@@ -15,9 +15,11 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import os
+import re
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -38,8 +40,9 @@ def install_crash_logging(log: logging.Logger, crash_log_path) -> None:
 
     A task of a thread pool is the exception: the executor catches whatever
     it raises and parks it in the Future, so the thread hook never runs and
-    a bot that never reads that Future loses the error. Pools therefore use
-    ``LoggingPool`` below."""
+    a bot that never reads that Future loses the error. A bot that submits
+    fire-and-forget should build its pools as ``LoggingPool`` below; a bare
+    ``ThreadPoolExecutor`` keeps that gap."""
     try:
         import faulthandler
         fh = open(crash_log_path, "a", buffering=1)
@@ -181,8 +184,44 @@ def load_bot_env(prefix: str | None = None, *, token_var: str | None = None,
 def temp_log_path(stem: str) -> Path:
     """The per-process temp log a bot writes to under pytest: the tests import
     the module while the live service owns the real log, and a due rollover of
-    that file fails on Windows (rename → sharing violation) on every emit."""
+    that file fails on Windows (rename → sharing violation) on every emit.
+    The name carries the pid, so every pytest process leaves a file of its own;
+    ``setup_logging`` removes the ones that are older than a week."""
     return Path(tempfile.gettempdir()) / f"{stem}-tests-{os.getpid()}.log"
+
+
+# A test log is kept for a week - time enough to read it after a red run - and
+# then removed by a later run: the temp folder would grow by a file per process.
+_TEST_LOG_KEEP_SECS = 7 * 24 * 3600
+_TEST_LOG_NAME = re.compile(r"(?P<stem>.+)-tests-\d+\.log")   # as temp_log_path names it
+
+
+def _sweep_stale_test_logs(path) -> None:
+    """Remove the logs earlier pytest processes left next to ``path``: the
+    names ``temp_log_path`` gives for the same stem and another pid, with the
+    handler's rollover suffix or without, last written more than a week ago.
+    A ``path`` that is not named that way is no test log: nothing is done.
+    Best-effort and silent: a file that is held, gone or unreadable stays, and
+    in doubt a file stays - a leftover costs disk space, an error here would
+    stop the tests of a bot from starting."""
+    try:
+        own = Path(path)
+        named = _TEST_LOG_NAME.fullmatch(own.name)
+        if named is None:
+            return
+        stale = re.compile(re.escape(named["stem"]) + r"-tests-\d+\.log(\.\d+)?")
+        cutoff = time.time() - _TEST_LOG_KEEP_SECS
+        with os.scandir(own.parent) as entries:
+            for entry in entries:
+                try:
+                    if (stale.fullmatch(entry.name) and not entry.name.startswith(own.name)
+                            and entry.is_file(follow_symlinks=False)
+                            and entry.stat(follow_symlinks=False).st_mtime < cutoff):
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+    except Exception:
+        pass
 
 
 def setup_logging(path, *, make_formatter: Callable[[], logging.Formatter],
@@ -195,12 +234,17 @@ def setup_logging(path, *, make_formatter: Callable[[], logging.Formatter],
     ``make_formatter`` builds a fresh formatter per handler (a bot's formatter
     may resolve its redactor at call time, so it is the bot that constructs
     it). With ``pytest_stem`` the file moves to ``temp_log_path(stem)`` while
-    pytest is loaded. ``replace_root_handlers`` drops whatever the root logger
+    pytest is loaded; a log named that way - however the bot got the path -
+    then has the stale files of earlier test runs removed: same stem, another
+    pid, older than a week (best-effort: a failure there is silent).
+    ``replace_root_handlers`` drops whatever the root logger
     already had (a re-run never regresses to a plain formatter); the default
     keeps the ``logging.basicConfig`` semantics of the consumers — a no-op if
     the root already has handlers — and then re-formats those handlers too."""
-    if pytest_stem and "pytest" in sys.modules:
-        path = temp_log_path(pytest_stem)
+    if "pytest" in sys.modules:
+        if pytest_stem:
+            path = temp_log_path(pytest_stem)
+        _sweep_stale_test_logs(path)
     # delay=True: the file opens on the first emit, so on the default path
     # (basicConfig a no-op) an unattached handler never holds the log open.
     handler = logging.handlers.RotatingFileHandler(
@@ -226,14 +270,20 @@ def resolve_bot_username(tg, log, *, fallback: str = "", redact=str) -> str:
     through the bot's ``tg``, else ``fallback`` (an environment value, or
     empty when neither is available). Logs which source won, so a start
     without network is visible in the log; a failed call is logged through
-    ``redact`` (the bot's token scrubber) and answers the fallback."""
+    ``redact`` (the bot's token scrubber) and answers the fallback - also when
+    the redactor itself raises: the line then names the error's type alone."""
     try:
         me = tg("getMe") or {}
         result = (me.get("result") or {}) if me.get("ok") else {}
         username = (result.get("username") or "").strip()
     except Exception as e:
-        log.warning("getMe failed (%s), using fallback BOT_USERNAME=%r",
-                    redact(e), fallback)
+        # A redactor that raises here would turn a start without network into
+        # a start that fails: name the error's type alone, never its text.
+        try:
+            why = redact(e)
+        except Exception:
+            why = f"<{type(e).__name__}>"
+        log.warning("getMe failed (%s), using fallback BOT_USERNAME=%r", why, fallback)
         return fallback
     if username:
         log.info("bot username: @%s", username)

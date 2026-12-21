@@ -16,6 +16,8 @@ if (-not (Test-Admin)) {
 
 $m = Read-Manifest (Get-ManifestPath $Manifest)
 $e = Get-BotEntry $m $Bot
+# Taken before the stop: afterwards the children of a pythonw-launched bot have no live parent to be found by.
+$kids = @(Get-BotChildren $e)
 
 try {
     Stop-ScheduledTask -TaskName $e.task -ErrorAction Stop
@@ -29,5 +31,5 @@ try {
 } catch {
     Write-Host 'No task to unregister.'
 }
-Stop-BotProcs $e { param($msg) Write-Host $msg }
+Stop-BotProcs $e { param($msg) Write-Host $msg } $kids
 Write-Host 'Done.'

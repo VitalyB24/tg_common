@@ -48,7 +48,9 @@ def connect(path, *, timeout: float = 5.0, isolation_level: str | None = "",
 @contextlib.contextmanager
 def tx(open_conn: Callable[[], sqlite3.Connection]):
     """`with tx(open_conn) as con:` - a fresh connection, committed on success,
-    rolled back on an exception, and closed either way."""
+    rolled back on an exception, and closed either way. A block that commits
+    or rolls back by itself is not an error: only what it left open is ended
+    here."""
     con = open_conn()
     try:
         if con.isolation_level is None:
@@ -58,10 +60,12 @@ def tx(open_conn: Callable[[], sqlite3.Connection]):
             try:
                 yield con
             except BaseException:
-                con.execute("ROLLBACK")
+                if con.in_transaction:      # the block may have ended it by itself
+                    con.execute("ROLLBACK")
                 raise
             else:
-                con.execute("COMMIT")
+                if con.in_transaction:
+                    con.execute("COMMIT")
         else:
             with con:
                 yield con

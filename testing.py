@@ -94,9 +94,10 @@ the whole suite:
 The auth store belongs to the same recipe: a grant or a revoke reached from any
 test would otherwise rewrite the authorized_chats.json next to bot.py, and the
 grants loaded from that file at import would leak into every test. One autouse
-fixture points the store into the test's temp folder and empties the granted
-set (a test that needs a granted chat calls `isolate_auth` again with its own
-`dynamic`):
+fixture points the store into the test's temp folder, empties the granted set
+and the /auth brute-force bookkeeping - a block one test earned does not
+answer for the next (a test that needs a granted chat calls `isolate_auth`
+again with its own `dynamic`):
 
     @pytest.fixture(autouse=True)
     def _isolated_auth(monkeypatch, tmp_path):
@@ -112,6 +113,7 @@ network and hard-exit verdicts.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
@@ -164,18 +166,26 @@ class FakeResponse:
     """A reply as `requests` shapes it, for a FakeSession queue: the status,
     `json()` (the `payload` - a successful sendMessage by default - raised
     when it is an exception; `json_error` raises the requests JSONDecodeError a non-JSON
-    body gives), `text` / `content` for the callers that read an error body,
+    body gives), `text` / `content` for the callers that read an error body
+    (empty unless given; `text_from_payload=True` fills them with the payload
+    as JSON text, the body a real reply carries),
     `headers` (read in any letter case, as those of a real reply),
-    `raise_for_status` with the HTTPError of a 4xx / 5xx carrying the reply,
+    `ok` and the truth value of the reply (false from 400 up, as `requests` has
+    them), `raise_for_status` with the HTTPError of a 4xx / 5xx carrying the reply,
     and the streamed side of a download: the context-manager protocol and
     `iter_content`, which hands `content` out in chunks."""
 
     def __init__(self, status: int = 200, payload=None, text: str = "", *,
                  content: bytes | None = None, json_error: bool = False,
-                 headers: Mapping[str, str] | None = None):
+                 headers: Mapping[str, str] | None = None,
+                 text_from_payload: bool = False):
         self.status_code = status
         self._payload = {"ok": True, "result": {"message_id": 1}} if payload is None else payload
         self._json_error = json_error
+        if (text_from_payload and not text and content is None and not json_error
+                and not isinstance(self._payload, Exception)):
+            # The body json() is parsed from; a text or a content given by the caller wins.
+            text = json.dumps(self._payload, ensure_ascii=False)
         self.text = text
         self.content = text.encode("utf-8") if content is None else content
         self.headers: CaseInsensitiveDict = CaseInsensitiveDict(headers or {})
@@ -191,6 +201,15 @@ class FakeResponse:
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
             raise requests.HTTPError(f"HTTP {self.status_code}", response=self)
+
+    @property
+    def ok(self) -> bool:
+        """False from 400 up - the `ok` of a `requests` reply, which is its truth
+        value as well: `if not r` is the refused branch."""
+        return self.status_code < 400
+
+    def __bool__(self) -> bool:
+        return self.ok
 
     def iter_content(self, chunk_size: int | None = None) -> Iterator[bytes]:
         """`content` in chunks of `chunk_size` bytes - the whole of it at once
@@ -229,7 +248,8 @@ class FakeSession:
     """A `requests.Session` double for the bot's `_SESSION`: records every
     `post` / `get` as `{"url": url, **kwargs}` into `posts` / `gets` and
     answers from `queue` in order - a FakeResponse is returned, an exception
-    instance is raised, an empty queue fails the test naming the call (the
+    (an instance or a class; KeyboardInterrupt and SystemExit too) is raised,
+    an empty queue fails the test naming the call (the
     bot token in the URL masked). Queue more replies with `queue.append` /
     `queue.extend`."""
 
@@ -243,7 +263,7 @@ class FakeSession:
             raise AssertionError(f"FakeSession: no queued response for {method} "
                                  f"{redact_bot_token(url)}")
         r = self.queue.pop(0)
-        if isinstance(r, Exception):
+        if isinstance(r, BaseException) or (isinstance(r, type) and issubclass(r, BaseException)):
             raise r
         return r
 
@@ -269,10 +289,15 @@ def isolate_auth(monkeypatch, auth, tmp_path, *, dynamic: Iterable[int] = _DEFAU
                  env_whitelist: Iterable[int] | None = None,
                  store_name: str = "authorized_chats.json") -> None:
     """Point a TgAuth at a temp store and reset its granted set, so /auth paths
-    never write test chat ids into the live file. `env_whitelist` is set only
-    when given (None leaves the bot's own whitelist alone)."""
+    never write test chat ids into the live file. The /auth brute-force
+    bookkeeping (failed attempts, the block, the block ladder) is emptied too:
+    a block one test earned must not answer for the next test. `env_whitelist`
+    is set only when given (None leaves the bot's own whitelist alone)."""
     monkeypatch.setattr(auth, "store_path", tmp_path / store_name)
     monkeypatch.setattr(auth, "_dynamic", set(dynamic))
+    for name in ("_attempts", "_blocked_until", "_block_count"):
+        if hasattr(auth, name):                       # a bare double carries none of them
+            monkeypatch.setattr(auth, name, {})
     if env_whitelist is not None:
         monkeypatch.setattr(auth, "env_whitelist", set(env_whitelist))
 
@@ -408,26 +433,47 @@ def submitted(pool: DummyPool) -> list[str]:
     return [name for name, _, _ in pool.submits]
 
 
-def kb_buttons(markup) -> list[dict]:
+def kb_buttons(markup, *, strict: bool = False) -> list[dict]:
     """The buttons of an inline keyboard as one flat list, row by row. `markup`
     is a `reply_markup` as the bot sent it: the dict, the JSON string a
     multipart upload carries, or None. A markup without `inline_keyboard` (a
-    reply keyboard, a keyboard removal) has no such buttons."""
+    reply keyboard, a keyboard removal) has no such buttons.
+
+    A check "for every button" passes over an empty list whatever the bot
+    sent. `strict=True` closes that: a markup without `inline_keyboard`, or
+    with not a single button in it, raises AssertionError."""
     if isinstance(markup, str):
         markup = json.loads(markup)
     rows = markup.get("inline_keyboard") if isinstance(markup, dict) else None
-    return [button for row in rows or () for button in row]
+    buttons = [button for row in rows or () for button in row]
+    if strict and rows is None:
+        raise AssertionError(f"the markup has no inline keyboard: {markup!r}")
+    if strict and not buttons:
+        raise AssertionError(f"the inline keyboard has no buttons: {markup!r}")
+    return buttons
 
 
-def kb_callbacks(markup) -> list[str]:
+def kb_callbacks(markup, *, strict: bool = False) -> list[str]:
     """The `callback_data` of the inline buttons of `markup`, in order; a
-    button that carries none (a URL button) is left out."""
-    return [button["callback_data"] for button in kb_buttons(markup) if "callback_data" in button]
+    button that carries none (a URL button) is left out. With `strict=True`
+    such a button raises AssertionError, and so does a markup without buttons
+    (see kb_buttons)."""
+    buttons = kb_buttons(markup, strict=strict)
+    bare = [button for button in buttons if "callback_data" not in button]
+    if strict and bare:
+        raise AssertionError(f"inline buttons without callback_data: {bare!r}")
+    return [button["callback_data"] for button in buttons if "callback_data" in button]
 
 
-def kb_texts(markup) -> list[str]:
-    """The labels of the inline buttons of `markup`, in order."""
-    return [button.get("text", "") for button in kb_buttons(markup)]
+def kb_texts(markup, *, strict: bool = False) -> list[str]:
+    """The labels of the inline buttons of `markup`, in order; a button without
+    `text` gives "". With `strict=True` such a button raises AssertionError,
+    and so does a markup without buttons (see kb_buttons)."""
+    buttons = kb_buttons(markup, strict=strict)
+    bare = [button for button in buttons if "text" not in button]
+    if strict and bare:
+        raise AssertionError(f"inline buttons without text: {bare!r}")
+    return [button.get("text", "") for button in buttons]
 
 
 # ---------------------------------------------------------------- update builders
@@ -607,11 +653,22 @@ def redact_bot_token(target) -> str:
     return _redact(target)
 
 
+def _sendmsg_address(args):
+    """Where socket.sendmsg(buffers[, ancdata[, flags[, address]]]) is told to
+    send: `args` are the arguments after the socket, positional only, and the
+    address is the fourth. None when the call names none."""
+    return args[3] if len(args) > 3 else None
+
+
 def block_real_network(monkeypatch) -> list[str]:
-    """Replace every way out of the process - a DNS lookup (the first step of any
-    requests/urllib call), a raw socket connect, requests.Session.request and
+    """Replace every way out of the process - a DNS lookup (getaddrinfo, the first
+    step of any requests/urllib call, and gethostbyname, gethostbyname_ex,
+    gethostbyaddr), a raw socket connect or connect_ex, a datagram sent with
+    sendto or with sendmsg to an explicit address, the connect and the addressed
+    sendto of asyncio's proactor loop, requests.Session.request and
     urllib.request.urlopen - by a stub that records the target and raises what
-    the real call raises offline. Returns the list the stubs record into
+    the real call raises offline (connect_ex returns an error code: it never
+    raises for a failed connect). Returns the list the stubs record into
     (`"<where> <target>"`, bot tokens redacted).
 
     The DNS stub keeps the real call's first step: a str host goes through the
@@ -620,7 +677,18 @@ def block_real_network(monkeypatch) -> list[str]:
 
     socket.socketpair() keeps working: on Windows it is a loopback listen plus
     a connect inside this process (asyncio makes one for every event loop), so
-    that one connect goes through; any other connect, loopback too, is blocked."""
+    that one connect goes through; any other connect, loopback too, is blocked.
+
+    asyncio's proactor loop (the default loop on Windows) does its socket I/O
+    through IocpProactor, past the socket methods, so the proactor's connect
+    and sendto are stubbed as well. A call that names no address is not a way
+    out and goes on to the real method: sendmsg can then only use a connection
+    made earlier, and making one is blocked; the proactor's sendto refuses a
+    missing address itself. A stub whose target the platform does not have
+    (sendmsg on Windows, the proactor elsewhere) is not installed.
+
+    Not closed: socket.getnameinfo (a reverse DNS lookup) and a named pipe a
+    proactor loop connects to (create_pipe_connection)."""
     attempts: list[str] = []
     real_connect = socket.socket.connect
     real_socketpair = socket.socketpair
@@ -639,12 +707,28 @@ def block_real_network(monkeypatch) -> list[str]:
             return real_connect(self, address, *args, **kwargs)
         return blocked_connect(self, address, *args, **kwargs)
 
+    def connect_ex(self, address, *args, **kwargs):
+        # connect_ex answers a failed connect with its error code, it does not raise.
+        attempts.append(redact_bot_token(f"socket.connect_ex {address}"))
+        return errno.ENETUNREACH
+
     def socketpair(*args, **kwargs):
         pairing.active = True
         try:
             return real_socketpair(*args, **kwargs)
         finally:
             pairing.active = False
+
+    def _addressed_only(real, where, address_of):
+        # Blocks the call that names an address. One that names none is not a
+        # way out: it goes on to the real method.
+        blocked = _stub(where, address_of, OSError)
+
+        def guarded(*args, **kwargs):
+            if address_of(*args, **kwargs) is None:
+                return real(*args, **kwargs)
+            return blocked(*args, **kwargs)
+        return guarded
 
     def dns_target(host, *a, **k):
         # The real getaddrinfo encodes a str host with the idna codec before any
@@ -656,8 +740,30 @@ def block_real_network(monkeypatch) -> list[str]:
 
     monkeypatch.setattr(socket, "getaddrinfo",
                         _stub("socket.getaddrinfo", dns_target, socket.gaierror))
+    for lookup, error in (("gethostbyname", socket.gaierror), ("gethostbyname_ex", socket.gaierror),
+                          ("gethostbyaddr", socket.herror)):
+        monkeypatch.setattr(socket, lookup, _stub(f"socket.{lookup}", dns_target, error))
     monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket.socket, "sendto",
+                        _stub("socket.sendto", lambda self, data, *rest, **k: rest[-1] if rest else None,
+                              OSError))
     monkeypatch.setattr(socket, "socketpair", socketpair)
+    if hasattr(socket.socket, "sendmsg"):  # a Windows socket has none
+        monkeypatch.setattr(socket.socket, "sendmsg",
+                            _addressed_only(socket.socket.sendmsg, "socket.sendmsg",
+                                            lambda self, *args, **kwargs: _sendmsg_address(args)))
+    if sys.platform == "win32":
+        # asyncio's proactor loop connects and sends datagrams through IocpProactor
+        # (ConnectEx, WSAConnect, WSASendTo), past the socket methods stubbed above.
+        # The module exists on Windows only, hence the import here.
+        from asyncio.windows_events import IocpProactor
+        monkeypatch.setattr(IocpProactor, "connect",
+                            _stub("asyncio.IocpProactor.connect",
+                                  lambda self, conn, address, *a, **k: address, OSError))
+        monkeypatch.setattr(IocpProactor, "sendto",
+                            _addressed_only(IocpProactor.sendto, "asyncio.IocpProactor.sendto",
+                                            lambda self, conn, buf, flags=0, addr=None: addr))
     monkeypatch.setattr(urllib.request, "urlopen",
                         _stub("urllib.request.urlopen",
                               lambda url, *a, **k: getattr(url, "full_url", url),

@@ -40,6 +40,7 @@ And in handle_callback (callbacks never carry /auth):
 from __future__ import annotations
 
 import hmac
+import html
 import json
 import logging
 import threading
@@ -54,8 +55,16 @@ MAX_AUTH_ATTEMPTS      = 3
 AUTH_BLOCK_SECONDS     = 3600    # base soft-block (1h) after first brute-force
 AUTH_BLOCK_MAX_SECONDS = 86400   # cap (24h) on the exponential backoff
 
+# Appended to the owner's "revoked" reply when the revoke did not reach the disk.
+REVOKE_UNSAVED_NOTE = ("\n⚠️ На диск не записано: после перезапуска бота доступ вернётся. "
+                       "Повторите /revoke позже.")
+
 
 class TgAuth:
+    # True while the store on disk exists but could not be read. Until it is read
+    # or set aside (_settle_unread), _save must not replace it.
+    _unread = False
+
     def __init__(self, env_whitelist: set[int], auth_code: str, store_path: Path):
         self.env_whitelist = set(env_whitelist)
         self.auth_code     = (auth_code or "").strip()
@@ -69,21 +78,30 @@ class TgAuth:
         # longer windows. Only reset on a successful auth (in-process; a bot
         # restart clears the in-memory ladder — accepted trade-off).
         self._block_count: dict[int, int]      = {}
+        # "" after a revoke that reached the disk, REVOKE_UNSAVED_NOTE after one
+        # that did not: handle_admin_cmd and AdminMenu append it to the reply.
+        self.last_revoke_note = ""
 
     # ----- persistence -----
 
     def _load(self) -> set[int]:
+        self._unread = False
         if not self.store_path.exists():
             return set()
         try:
             # On Windows another process may hold the file for a moment. Wait it
-            # out: a start that read nothing holds an empty set, and the next
-            # /auth would save the store without the grants given before.
-            text = _retry_held_file(lambda: self.store_path.read_text(encoding="utf-8"))
+            # out: a start that read nothing holds an empty set until the next
+            # /auth or /revoke reads the store once more (_settle_unread).
+            # utf-8-sig: a store saved by hand (Notepad, PowerShell 5.1) carries a BOM.
+            text = _retry_held_file(lambda: self.store_path.read_text(encoding="utf-8-sig"))
             data = json.loads(text)
             raw = data.get("chat_ids", [])
+            if not isinstance(raw, list):
+                raise ValueError(f"chat_ids is {type(raw).__name__}, not a list")
         except Exception as e:
             log.warning("auth-store load failed (%s): %s", self.store_path, e)
+            # The grants in the file were not read: see _settle_unread.
+            self._unread = True
             return set()
         # Per-record tolerant: one malformed entry (a hand-edited null / "abc")
         # must not throw away EVERY dynamic /auth grant — skip it with a warning
@@ -93,20 +111,54 @@ class TgAuth:
         for x in raw if isinstance(raw, list) else []:
             try:
                 out.add(int(x))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 log.warning("auth-store: skipping malformed chat_id %r (%s)",
                             x, self.store_path)
         return out
 
-    def _save(self) -> None:
+    def _settle_unread(self) -> None:
+        """Before the granted set is changed and saved after a start that could
+        not read the store: read it once more and merge the grants given before.
+        A store that still can not be read is moved aside (never over an earlier
+        copy), so the save that follows starts a new file and the old bytes stay
+        for the owner. Called under self._lock. Never raises: a store that can be
+        neither read nor moved stays flagged, and _save leaves it alone."""
+        if not self._unread:
+            return
+        earlier = self._load()
+        if not self._unread:
+            self._dynamic |= earlier
+            return
         try:
+            n = 1
+            aside = Path(f"{self.store_path}.unread-{n}")
+            while aside.exists():
+                n += 1
+                aside = Path(f"{self.store_path}.unread-{n}")
+            self.store_path.replace(aside)
+        except OSError as e:
+            log.warning("auth-store could not be set aside (%s): %s", self.store_path, e)
+            return
+        self._unread = False
+        log.warning("auth-store could not be read and is set aside as %s: the grants "
+                    "in it are not in the new store", aside)
+
+    def _save(self) -> bool:
+        """True when the store was written; a refused write is logged and answered False."""
+        try:
+            if self._unread:
+                # Neither read nor set aside (_settle_unread): the file is still
+                # the only copy of the earlier grants - it is not replaced.
+                raise OSError("the store on disk was not read; it is left as it is")
             payload = {"chat_ids": sorted(self._dynamic)}
             # Atomic write via the shared helper (unique tmp sibling + fsync +
             # os.replace) — a crash mid-write must not corrupt the store and
             # lose every dynamic /auth grant.
             atomic_write_json(str(self.store_path), payload)
+            return True
         except Exception as e:
             log.warning("auth-store save failed (%s): %s", self.store_path, e)
+            return False
 
     # ----- query -----
 
@@ -122,9 +174,10 @@ class TgAuth:
 
     def revoke(self, chat_id: int) -> bool:
         with self._lock:
+            self._settle_unread()
             if chat_id in self._dynamic:
                 self._dynamic.remove(chat_id)
-                self._save()
+                self.last_revoke_note = "" if self._save() is not False else REVOKE_UNSAVED_NOTE
                 log.info("auth revoked chat_id=%s", chat_id)
                 return True
             return False
@@ -197,7 +250,7 @@ class TgAuth:
 
     def handle_admin_cmd(self, chat_id: int, text: str, *,
                          from_id: int | None = None) -> str | None:
-        """Handle /whoami and /revoke from an already-authorized chat.
+        """Handle /whoami, /revoke and a repeated /auth from an already-authorized chat.
 
         Returns a reply string, or None if the message isn't one of these
         commands. Caller is expected to call this only after is_authorized().
@@ -205,11 +258,23 @@ class TgAuth:
         owner gate when given; None falls back to chat_id (safe only in
         private chats — do NOT put GROUP ids into the ENV-whitelist of a bot
         that doesn't pass from_id, or every member would pass the gate).
+        A repeated ``/auth`` - with a code, without one, or as ``/auth@bot`` -
+        from a chat that has access is answered with one fixed line and nothing
+        else: the code is not compared, no attempt is counted, nothing is
+        stored or logged. A chat without access gets None here: its ``/auth``
+        belongs to try_auth().
         """
         if not text:
             return None
         parts = text.split()
         head = parts[0]
+
+        if head.partition("@")[0] == "/auth":
+            # The chat is in already, and what follows the command is the access
+            # code: it is not compared and must not reach the bot's own handlers.
+            with self._lock:
+                known = chat_id in self.env_whitelist or chat_id in self._dynamic
+            return "✅ Доступ уже есть." if known else None
 
         if head == "/whoami":
             with self._lock:
@@ -240,7 +305,7 @@ class TgAuth:
             try:
                 target = int(parts[1])
             except ValueError:
-                return f"❌ Неверный chat_id: <code>{parts[1]}</code>"
+                return f"❌ Неверный chat_id: <code>{html.escape(parts[1][:64])}</code>"
 
             with self._lock:
                 if target in self.env_whitelist:
@@ -248,7 +313,7 @@ class TgAuth:
                             "отозвать можно только через env var, не через /revoke.")
 
             if self.revoke(target):
-                return f"✅ Отозван <code>{target}</code>."
+                return f"✅ Отозван <code>{target}</code>." + self.last_revoke_note
             return f"❌ <code>{target}</code> не найден в /auth-списке."
 
         return None
@@ -304,6 +369,7 @@ class TgAuth:
             # auth_code broke /auth entirely.
             if hmac.compare_digest(provided.encode("utf-8", "replace"),
                                    self.auth_code.encode("utf-8", "replace")):
+                self._settle_unread()
                 self._dynamic.add(chat_id)
                 self._save()
                 self._attempts.pop(chat_id, None)

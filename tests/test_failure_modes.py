@@ -251,7 +251,7 @@ def test_get_flag_honours_default_under_the_empty_string_missing_policy():
     try:
         con.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
         kv = KVStore("settings", missing="")
-        assert kv.get_flag(con, "absent", True) is True     # currently False: "" == "1"
+        assert kv.get_flag(con, "absent", True) is True
     finally:
         con.close()
 
@@ -287,7 +287,7 @@ def test_tx_rolls_back_a_raising_block_under_an_autocommit_opener(tmp_path):
             raise RuntimeError("boom")
     chk = sqlite3.connect(path)
     try:
-        assert chk.execute("SELECT count(*) FROM t").fetchone()[0] == 0   # currently 1: nothing rolled back
+        assert chk.execute("SELECT count(*) FROM t").fetchone()[0] == 0
     finally:
         chk.close()
 
@@ -316,7 +316,11 @@ def test_register_gives_up_when_the_token_factory_never_yields_a_fresh_token():
 
     t = threading.Thread(target=second, daemon=True)
     t.start()
-    t.join(2.0)
+    # A healthy register() is back as soon as its attempts are spent - about a
+    # second of the factory's waits on an idle machine, several times that on a
+    # loaded runner. The wide allowance is paid in full only by a search that
+    # really never ends.
+    t.join(30.0)
     still_spinning = t.is_alive()
     release.set()            # let a runaway loop finish so it cannot leak into later tests
     t.join(5.0)

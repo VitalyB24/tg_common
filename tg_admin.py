@@ -57,9 +57,12 @@ class AdminMenu:
         edit         — edit_message(chat_id, msg_id, text, reply_markup=None)
         answer_cb    — answer_callback(cb_id, text="")
         resolve_name — optional callable(int) -> str  (chat display name)
-        restart_fn   — optional callable(chat_id) -> None. If given, the menu
+        restart_fn   — optional callable(chat_id) -> bool | None. If given, the menu
                        shows a «🔄 Перезапустить бота» button with a confirm
                        step; on confirm restart_fn(chat_id) is invoked.
+                       A raised exception or an explicit False means "the
+                       restart was not started" and is reported to the
+                       owner; None and any other answer mean "accepted".
         """
         self.auth         = auth
         self.send         = send
@@ -195,9 +198,13 @@ class AdminMenu:
         self.edit(chat_id, msg_id,
                   "🔄 <b>Перезапускаюсь…</b>\nВернусь через ~15 сек.")
         try:
-            self.restart_fn(chat_id)
+            refused = self.restart_fn(chat_id) is False
+            if refused:
+                log.warning("restart_fn answered False: the restart was not started")
         except Exception:
             log.exception("restart_fn failed")
+            refused = True
+        if refused:
             self.send(chat_id, "❌ Не смог запустить перезапуск — см. лог.")
 
     # ---------- screens ----------
@@ -270,7 +277,8 @@ class AdminMenu:
             return
         ok = self.auth.revoke(target)
         if ok:
-            text = f"✅ Отозван {self._fmt(target)}."
+            text = (f"✅ Отозван {self._fmt(target)}."
+                    + getattr(self.auth, "last_revoke_note", ""))
         else:
             text = f"❌ <code>{target}</code> не найден в /auth-списке."
         self.edit(chat_id, msg_id, text, reply_markup=_kb_back())

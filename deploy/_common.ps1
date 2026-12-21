@@ -39,6 +39,11 @@ function Get-BotEntry($Manifest, [string]$Name) {
     foreach ($req in @('dir', 'task')) {
         if (-not $e.$req) { throw "bot '$Name': '$req' is required in the manifest" }
     }
+    foreach ($kept in $e.keep_processes) {
+        if ($kept -isnot [string] -or -not $kept.Trim()) {
+            throw "bot '$Name': 'keep_processes' must be a script name or a list of script names"
+        }
+    }
     $e | Add-Member -NotePropertyName name -NotePropertyValue $Name -Force
     return $e
 }
@@ -94,18 +99,45 @@ function Get-CodeStamp($Entry) {
     return ($parts -join ', ')
 }
 
+function Test-KeptProcess($Entry, $Proc, [string]$ScriptRx) {
+    # keep_processes (optional) names scripts of the bot folder that run as
+    # processes of their own and are not the bot - a side job that has to outlive
+    # a restart. Such a process is left alone when the bot is stopped and is not
+    # taken for the started bot. $ScriptRx is the pattern Get-BotProcs selects a
+    # python by: it ends where the script's path below the bot folder begins.
+    # That path - up to the closing quote, or up to the first blank when the
+    # argument is not quoted - has to equal a listed name; a name that is only
+    # a part of it does not count.
+    $names = @($Entry.keep_processes | Where-Object { $_ })
+    if ($names.Count -eq 0 -or $Proc.CommandLine -notmatch $ScriptRx) { return $false }
+    $head = $Matches[0]
+    $rest = $Proc.CommandLine.Substring($head.Length)
+    $dirLength = ([string]$Entry.dir).TrimEnd('\').Length + 1
+    if ($head.Length -gt $dirLength -and $head[$head.Length - $dirLength - 1] -eq '"') { $path = ($rest -split '"')[0] }
+    else { $path = ($rest -split '\s')[0] }
+    return ($names -contains $path)
+}
+
 function Get-BotProcs($Entry) {
-    # python/pythonw running anything from the bot folder, plus a cmd.exe launcher wrapper of it
-    $leaf = Get-BotLeaf $Entry
-    $pyPat = '*\' + $leaf + '\*'
-    $cmdPat = '*\' + $leaf + '\*.cmd*'
+    # python/pythonw whose script argument lies in the bot folder, plus a cmd.exe
+    # running a launcher wrapper (*.cmd) from it. The whole folder path is compared,
+    # and only at the place of the script: a folder of the same name elsewhere (a
+    # second clone) and a path into the bot folder handed to another program
+    # (pytest, an IDE runner, copy) do not make a process the bot's. Interpreter
+    # switches before the script (-u, -X utf8) and the switches of cmd are skipped.
+    # In doubt a process is NOT the bot's: the restart then says "no bot process"
+    # aloud instead of killing a stranger or confirming a start it did not see.
+    $dir = [regex]::Escape(([string]$Entry.dir).TrimEnd('\')) + '\\'
+    $pyRx = '^\s*"?(?:[^"]*\\)?pythonw?(?:\.exe)?"?(?:\s+-[XW]\s+[^\s"-]\S*|\s+-[^\s"]+)*\s+"?' + $dir
+    $cmdRx = '^\s*"?(?:[^"]*\\)?cmd(?:\.exe)?"?(?:\s+/\S+)*\s+"*' + $dir + '[^"]*\.cmd'
     Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='cmd.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.CommandLine -and (
-                ($_.Name -ne 'cmd.exe' -and $_.CommandLine -like $pyPat) -or
-                ($_.Name -eq 'cmd.exe' -and $_.CommandLine -like $cmdPat)
+                ($_.Name -ne 'cmd.exe' -and $_.CommandLine -match $pyRx) -or
+                ($_.Name -eq 'cmd.exe' -and $_.CommandLine -match $cmdRx)
             )
-        }
+        } |
+        Where-Object { -not (Test-KeptProcess $Entry $_ $pyRx) }
 }
 
 function Get-ChildKills($Entry, $BotProcs) {
@@ -119,11 +151,29 @@ function Get-ChildKills($Entry, $BotProcs) {
         Where-Object { ($names -contains $_.Name) -and ($ids -contains $_.ParentProcessId) })
 }
 
-function Stop-BotProcs($Entry, $Log) {
+function Get-BotChildren($Entry) {
+    # The bot's live children named in child_processes. The scripts take this list
+    # BEFORE they stop the task and hand it to Stop-BotProcs: when the task's root
+    # process is the bot's own python (launcher pythonw), the stop takes the parent
+    # away, and a child without a live parent cannot be found by it any more.
+    return @(Get-ChildKills $Entry @(Get-BotProcs $Entry))
+}
+
+function Stop-BotProcs($Entry, $Log, $Children = @()) {
     # Stop-ScheduledTask only stops the task's root process; the python child and
     # the bot's own children survive it and keep polling. Kill them by folder.
+    # $Children is the list Get-BotChildren gave before the stop; a child from it is
+    # killed only while its id still belongs to the same process (same name, same
+    # creation time): an id is free for another process once its owner has ended.
+    # One that is a bot process itself (a wrapper's python) is killed as such, once.
     $procs = @(Get-BotProcs $Entry)
     $kids = @(Get-ChildKills $Entry $procs)
+    $known = @($procs + $kids | ForEach-Object { $_.ProcessId })
+    foreach ($c in @($Children | Where-Object { $_ })) {
+        if ($known -contains $c.ProcessId) { continue }
+        $now = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $c.ProcessId) -ErrorAction SilentlyContinue
+        if ($now -and $now.Name -eq $c.Name -and $now.CreationDate -eq $c.CreationDate) { $kids += $c; $known += $c.ProcessId }
+    }
     foreach ($p in $procs) {
         & $Log ("killing leftover " + $p.Name + " PID " + $p.ProcessId)
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
@@ -237,11 +287,14 @@ function Send-BotMessage($Entry, [int64]$ChatId, [string]$Text, $ReplyMarkup, $L
     if ($ReplyMarkup) { $payload['reply_markup'] = $ReplyMarkup }
     $body = $payload | ConvertTo-Json -Compress -Depth 10
     $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+    # The log names the chat by the tail of its id: a restart report gets forwarded.
+    $id = [string]$ChatId
+    $who = '*' + $id.Substring($id.Length - [Math]::Min(4, [int][Math]::Floor($id.Length / 2)))
     try {
         Invoke-RestMethod -Method POST -Uri ("https://api.telegram.org/bot" + $tok + "/sendMessage") `
             -Body $bytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 15 | Out-Null
-        & $Log ("notified chat " + $ChatId)
-    } catch { & $Log ("notify failed for chat " + $ChatId + ": " + $_) }
+        & $Log ("notified chat " + $who)
+    } catch { & $Log ("notify failed for chat " + $who + ": " + $_) }
 }
 
 function Get-FingerprintCopyPath($Entry) {

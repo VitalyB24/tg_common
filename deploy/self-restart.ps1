@@ -11,7 +11,9 @@
 # owners get the bottom menu re-docked on start; logs the code the bot is
 # started on (checkout ids, see Get-CodeStamp); starts the task; waits for
 # the new process; sends the "back online" notice (text and optional reply
-# keyboard from the manifest) to -NotifyChatId.
+# keyboard from the manifest) to -NotifyChatId. When no process shows up in
+# about a minute, the notice says that instead: notify.waiting of the manifest
+# or, without the key, a built-in text (an empty notify.waiting sends nothing).
 #
 # Runs under the task's account (SYSTEM), so no elevation is needed. ASCII only.
 
@@ -45,10 +47,12 @@ Start-Sleep -Seconds $DelaySeconds
 Wait-BotIdle $e $MaxWaitSeconds ${function:Log}
 Start-Sleep -Seconds 2
 
+# Taken before the stop: afterwards the children of a pythonw-launched bot have no live parent to be found by.
+$kids = @(Get-BotChildren $e)
 Log ("stopping " + $e.task)
 try { Stop-ScheduledTask -TaskName $e.task -ErrorAction Stop } catch { Log "stop failed: $_" }
 Start-Sleep -Seconds 2
-Stop-BotProcs $e ${function:Log}
+Stop-BotProcs $e ${function:Log} $kids
 if ($e.redock -eq 'fingerprint') { Reset-KeyboardFingerprints $e ${function:Log} }
 Start-Sleep -Seconds 1
 
@@ -63,7 +67,16 @@ if ($proc.Count -gt 0) {
     Send-BotMessage $e $NotifyChatId $e.notify.back_online $kb ${function:Log}
 } else {
     Log "WARN: no bot process after ~60s"
-    Send-BotMessage $e $NotifyChatId $e.notify.waiting $null ${function:Log}
+    # The chat that asked for the restart is told that the bot did not come up:
+    # in the words of notify.waiting when the manifest has the key (an empty
+    # string switches the notice off), in the built-in ones otherwise. Nothing
+    # waits for the bot after this line, so the built-in text promises no start.
+    # A notice that is not sent leaves a line with the reason in the log.
+    $text = 'The bot has not come up within a minute after the restart. See self-restart.log and bot.log in the bot folder.'
+    if ($e.notify -and $e.notify.PSObject.Properties['waiting']) { $text = [string]$e.notify.waiting }
+    if ($NotifyChatId -eq 0) { Log 'notify skipped: no chat to notify' }
+    elseif (-not $text) { Log 'notify skipped: notify.waiting is empty in the manifest' }
+    else { Send-BotMessage $e $NotifyChatId $text $null ${function:Log} }
 }
 if ($e.redock -eq 'fingerprint') { Remove-FingerprintCopy $e ($proc.Count -gt 0) ${function:Log} }
 Log "=== self-restart done ==="

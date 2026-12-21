@@ -111,8 +111,9 @@ def run_long_poll(fetch: Callable[[object], dict], dispatch: Callable[[dict], No
     exponentially (``backoff_base``/``backoff_cap``), and after
     ``escalate_after`` failures in a row the warning becomes an error. A
     ``no_backoff_errors`` instance (a transport's read timeout) just re-polls.
-    A ``{"ok": false}`` body backs off the same way; error code 409 (another
-    instance is polling) additionally honours ``conflict_floor`` seconds.
+    A ``{"ok": false}`` body backs off and escalates the same way; error code
+    409 (another instance is polling) additionally honours ``conflict_floor``
+    seconds.
 
     Per batch, the offset is advanced past every update first; then
     ``on_batch(updates)`` may veto dispatching (return False — a bot that skips
@@ -151,8 +152,11 @@ def run_long_poll(fetch: Callable[[object], dict], dispatch: Callable[[dict], No
             delay = backoff_delay(consec_errors, base=backoff_base, cap=backoff_cap)
             if conflict_floor is not None and r.get("error_code") == 409:
                 delay = max(delay, conflict_floor)
-            log.warning("getUpdates not ok (%d in a row), backing off %ds: %r",
-                        consec_errors, delay, r)
+            # A refusal that comes as a body (401, 409, a JSON 5xx) does not pass
+            # by itself either: the same threshold makes its line an error.
+            note = log.error if escalate_after and consec_errors >= escalate_after else log.warning
+            note("getUpdates not ok (%d in a row), backing off %ds: %r",
+                 consec_errors, delay, r)
             time.sleep(delay)
             continue
         consec_errors = 0

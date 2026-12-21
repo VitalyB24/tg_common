@@ -40,6 +40,8 @@ Where things live (nothing is hard-coded to a machine):
   interpreters  --python 3.12=PATH, else LOCAL_CI_PYTHON_3_12, else
                 <root>/python/3.12*, else the ``py`` launcher or python3.12 on
                 PATH, else the interpreter running this tool.
+                A named interpreter (the first two) that is missing or of
+                another version stops the run: it is never replaced.
   other clones  repositories a workflow checks out besides its own are taken
                 from the folder that holds this package's clone (--clones or
                 LOCAL_CI_CLONES to override), never from the network.
@@ -48,6 +50,9 @@ The root must not sit below a folder that contains those other clones: code
 that looks for a sibling package by walking up the tree would find the real
 clone there even when the workflow forgot to check it out, and the local run
 would pass where the hosted one fails. The tool refuses such a root.
+It also refuses a root in or below the folder that holds the tested clone,
+whatever the workflow checks out: the clones next door are within reach of
+such a walk from there just the same.
 
 Needs Python 3.12+ and PyYAML for itself; git, and bash or PowerShell for the
 steps. Exit codes: 0 - every step of every leg passed; 1 - something failed;
@@ -87,6 +92,7 @@ RUN_MARKER = ".local-ci-run"
 SLOW_PLUGIN = "local_ci_slow"
 DEFAULT_JOB_TIMEOUT_MIN = 360.0  # the hosted runner's own ceiling for a job
 KEEP_RUNS = 5
+RESERVATION_DAYS = 7  # how long the name a run reserved keeps prune() away from the run's folders
 LOG_TAIL_LINES = 30
 IS_WINDOWS = os.name == "nt"
 VENV_ARGS: tuple[str, ...] = ()  # the tests of this tool add --without-pip here
@@ -507,14 +513,26 @@ def _probe_python(exe: str | Path, version: str) -> str | None:
     return full if proc.returncode == 0 and (full == version or full.startswith(version + ".")) else None
 
 
+def _named_python(path: str, version: str, source: str) -> tuple[Path, str]:
+    """The interpreter the caller named for ``version`` and its full version. One that is missing
+    or of another version is refused, never replaced by an interpreter found elsewhere."""
+    full = _probe_python(path, version) if Path(path).is_file() else None
+    if full is None:
+        what = f"not a working Python {version}" if Path(path).is_file() else "not a file"
+        raise LocalCIError(f"{source}: {path} is {what}; a named interpreter is never replaced by another one")
+    return Path(path), full
+
+
 def find_python(version: str, root: Path, explicit: dict[str, str]) -> tuple[Path, str] | None:
-    """An interpreter of ``version`` ("3.12") and its full version, or None."""
+    """An interpreter of ``version`` ("3.12") and its full version, or None. One the caller named -
+    ``--python VERSION=PATH``, else the LOCAL_CI_PYTHON_ variable of the version - is the answer or
+    a LocalCIError: it is not passed over for the next place to look."""
     candidates: list[str | Path] = []
     if version in explicit:
-        candidates.append(explicit[version])
+        return _named_python(explicit[version], version, f"--python {version}")
     named = os.environ.get(PYTHON_ENV_PREFIX + version.replace(".", "_"))
     if named:
-        candidates.append(named)
+        return _named_python(named, version, PYTHON_ENV_PREFIX + version.replace(".", "_"))
     store = root / "python"
     if store.is_dir():
         for folder in sorted((d for d in store.iterdir() if d.is_dir() and d.name.startswith(version)),
@@ -625,6 +643,7 @@ class Leg:
     notes: list[str] = dataclasses.field(default_factory=list)
     packages: str = ""  # packages installed in other versions than the interpreter running this tool has
     slow: dict[str, dict] = dataclasses.field(default_factory=dict)  # variant name -> plugin report
+    unselected: bool = False  # slow command: no test of this leg was chosen, so nothing was slowed down
 
     # The folders a step works in have short names on purpose: paths come out about as long as on the
     # hosted runner, so a test that puts paths into a size-limited message, or code close to the
@@ -924,9 +943,20 @@ def run_leg(leg: Leg, options: Options) -> Leg:
     return leg
 
 
+def _unslowed(mode: str, info: dict) -> str:
+    """Why a test that passed was not slowed in full, or "": its stall budget ran out, or - in the
+    modes that add stalls - not one stall was added to it."""
+    if info["outcome"] != "passed":
+        return ""
+    if info.get("budget_exhausted"):
+        return "out of budget"
+    return "without a stall" if mode in ("main", "background") and info.get("stalls") == 0 else ""
+
+
 def _run_variants(leg: Leg, step: Step, options: Options, deadline: float) -> None:
     selection = _slow_selection(leg, step, options)
     if not selection:
+        leg.unselected = True
         leg.results.append(StepResult(f"{step.name} [slow]", "skipped", 0.0, "no timer-dependent tests found"))
         say(leg, "skipped slow modes: no timer-dependent tests found")
         return
@@ -946,6 +976,14 @@ def _run_variants(leg: Leg, step: Step, options: Options, deadline: float) -> No
             bad = sorted(node for node, info in tests.items() if info["outcome"] not in ("passed", "skipped"))
             result.detail = f"{len(tests) - len(bad)} of {len(tests)} test(s) hold" + \
                 (f"; fail: {bad[0]}" + (f" and {len(bad) - 1} more" if len(bad) > 1 else "") if bad else "")
+            weak = [_unslowed(variant.name, info) for info in tests.values()]
+            result.detail += "".join(f"; {weak.count(why)} {why}" for why in sorted(set(weak)) if why)
+            data = leg.slow[variant.name]
+            repeat = int(data.get("repeat") or 1) if data.get("mode") in ("clock", "repeat") else 1
+            short = sorted(node for node, info in tests.items() if 0 < info.get("runs", repeat) < repeat)
+            if short:
+                leg.notes.append(f"{leg.label}, {variant.name}: {len(short)} test(s) ran fewer than {repeat} times "
+                                 f"({short[0]}" + (f" and {len(short) - 1} more" if len(short) > 1 else "") + ")")
             missing = leg.slow[variant.name].get("unmatched") or []
             if missing:
                 note = f"{leg.label}: no such test(s): {', '.join(missing[:5])}"
@@ -1006,6 +1044,12 @@ def check_root(root: Path, repos: list[Repo], sibling_names: set[str]) -> Path:
                     f"the root {root} sits below {parent}, which contains {name}: code that looks for {name} by "
                     f"walking up the tree would find that copy even if the workflow forgot to check it out. "
                     f"Choose a root elsewhere (--root or {ROOT_ENV}).")
+    for repo in repos:
+        if root == repo.path.parent or repo.path.parent in root.parents:
+            raise LocalCIError(
+                f"the root {root} sits in or below {repo.path.parent}, which holds the clone of {repo.name}: code "
+                f"that looks for a package next door by walking up the tree would find a clone there even if the "
+                f"workflow never checks it out. Choose a root elsewhere (--root or {ROOT_ENV}).")
     return root
 
 
@@ -1150,7 +1194,11 @@ def report(legs: list[Leg], run_dir: Path, slow: bool) -> int:
 
 
 def _report_slow(legs: list[Leg]) -> None:
+    idle = sorted({leg.repo.name for leg in legs if leg.unselected})
+    if idle:
+        print(f"\nNo timer-dependent tests were selected in {', '.join(idle)}: nothing was slowed down there.")
     modes = sorted({mode for leg in legs for mode in leg.slow})
+    partly: list[list[str]] = []
     rows: list[list[str]] = []
     for leg in legs:
         tests = sorted({node for data in leg.slow.values() for node in data.get("tests", {})})
@@ -1161,29 +1209,57 @@ def _report_slow(legs: list[Leg]) -> None:
                 if info is None:
                     cells.append("-")
                 elif info["outcome"] in ("passed", "skipped"):
-                    cells.append("ok" if info["outcome"] == "passed" else "skip")
+                    why = _unslowed(mode, info)
+                    cells.append(("ok, " + why if why else "ok") if info["outcome"] == "passed" else "skip")
                 else:
                     runs = info.get("runs", 1)
                     cells.append("FAIL" if runs <= 1 else f"FAIL {info.get('failed_runs', runs)}/{runs}")
             if any(cell.startswith("FAIL") for cell in cells):
                 rows.append([leg.repo.name, leg.python_full or leg.version, node, *cells])
-    print("\nTests that do not hold on a slow runner:" if rows else "\nEvery selected test holds in every mode.")
+            elif any(cell.startswith("ok, ") for cell in cells):
+                partly.append([leg.repo.name, leg.python_full or leg.version, node, *cells])
+    if partly:
+        print("\nTests that passed without the whole slowdown (out of budget: the stall budget ran out before the "
+              "test ended; without a stall: the mode added no stall to it):")
+        print_table(partly, ["repository", "python", "test", *modes])
+        if not rows:
+            return
+    if rows or not idle:
+        print("\nTests that do not hold on a slow runner:" if rows else "\nEvery selected test holds in every mode.")
+    elif any(leg.slow for leg in legs):
+        print("\nThe tests selected in the other repositories hold in every mode.")
     if rows:
         print_table(rows, ["repository", "python", "test", *modes])
 
 
+def _reserved(root: Path) -> list[str]:
+    """The names of the runs that are still going under ``root``: run_token() makes h/<name>- and
+    the end of the run removes it. A run that was killed leaves its name behind for good, so a
+    reservation older than RESERVATION_DAYS no longer counts."""
+    cutoff = time.time() - RESERVATION_DAYS * 86400
+    try:
+        return [d.name[:-1] for d in (root / "h").iterdir()
+                if d.name.endswith("-") and len(d.name) > 1 and d.stat().st_mtime > cutoff]
+    except OSError:
+        return []
+
+
 def prune(root: Path, keep: int, current: Path) -> None:
-    """Drop the oldest runs - their logs and whatever working folders they kept - beyond ``keep``."""
+    """Drop the oldest runs - their logs and whatever working folders they kept - beyond ``keep``.
+    A run that still holds the name it reserved is going on: its folders stay."""
     runs = root / "runs"
     if not runs.is_dir():
         return
     old = sorted((d for d in runs.iterdir() if d.is_dir() and (d / RUN_MARKER).is_file() and d != current),
                  key=lambda d: d.name)
+    live = _reserved(root)
     for folder in old[:max(len(old) - keep + 1, 0)]:
         try:
             tokens = json.loads((folder / RUN_MARKER).read_text(encoding="utf-8") or "[]")
         except (OSError, ValueError):
             tokens = []
+        if any(isinstance(token, str) and token.startswith(name) for token in tokens for name in live):
+            continue
         for token in tokens:
             if isinstance(token, str) and re.fullmatch(r"[0-9a-z]{2,12}", token):
                 for letter in "whtv":

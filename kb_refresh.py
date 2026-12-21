@@ -32,7 +32,7 @@ import hashlib
 import json
 from collections.abc import Callable, Iterable
 
-from tg_common.tg_util import atomic_write_json
+from tg_common.tg_util import _retry_held_file, atomic_write_json
 
 
 def kb_fingerprint(kb: dict) -> str:
@@ -52,10 +52,16 @@ def _legacy_equal(stored, fp: str) -> bool:
 def load_kb_prints(path, *, log=None) -> dict:
     """The stored fingerprints. A missing file is the normal first start and
     gives {} silently; a file that cannot be read or is not a JSON object also
-    gives {} (the keyboard then goes to everyone) with a warning in the log."""
-    try:
+    gives {} (the keyboard then goes to everyone) with a warning in the log.
+    On Windows a read refused with PermissionError (another process holds the
+    file for a moment) is retried after 20, 40, 80, 160 and 320 ms before it
+    counts as unreadable, as in jsonstore.load_json."""
+    def read():
         with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+            return json.load(f)
+
+    try:
+        data = _retry_held_file(read)
     except FileNotFoundError:
         return {}
     except Exception as e:

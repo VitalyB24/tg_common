@@ -51,6 +51,9 @@ class _Log:
     def __init__(self):
         self.records = []
 
+    def info(self, *a, **k):
+        pass
+
     def warning(self, *a, **k):
         self.records.append(("warning", a))
 

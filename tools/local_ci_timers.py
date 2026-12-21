@@ -26,7 +26,10 @@ the listed tests on a simulated slow runner to see which of them really break.
 
 ``scan_tree`` returns the places and the node ids of the tests they belong to:
 the test itself, or every test that uses the fixture or helper holding the
-place. Standard library only.
+place - by its name, as a method through ``self`` or ``cls``, by the name of
+its class, or through ``usefixtures``. A helper of another module is not read:
+a test that names one of ``REAL_TIME_HELPERS`` is selected as it is. When in
+doubt a test is selected - one run more costs seconds. Standard library only.
 """
 from __future__ import annotations
 
@@ -42,6 +45,9 @@ from pathlib import Path
 SLEEP_BELOW = 1.0
 DELAY_BELOW = 0.2
 SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".ruff_cache"})
+# Helpers of other modules that wait on real time inside. The scan reads test files only and never
+# sees such a wait, so a test that names one of them is selected as it is.
+REAL_TIME_HELPERS = frozenset({"OverlapProbe"})
 
 _TIME_WORDS = re.compile(r"(delay|debounce|timeout|interval|grace|ttl|wait|period|backoff|sleep|tick|poll|"
                          r"window|throttle|cooldown|secs?$|seconds|_ms$|millis)", re.I)
@@ -71,7 +77,7 @@ class _Function:
     qualname: str
     is_test: bool
     autouse: bool
-    names: frozenset[str]  # every name the function mentions, its parameters included
+    names: frozenset[str]  # every name the function mentions: parameters, self.x / cls.x and usefixtures included
 
 
 def is_test_file(name: str) -> bool:
@@ -225,6 +231,21 @@ def _decorated_fixture(node: ast.AST) -> tuple[bool, bool]:
     return False, False
 
 
+def _usefixtures(nodes: list[ast.AST]) -> set[str]:
+    """The fixture names given to ``usefixtures(...)`` anywhere inside ``nodes``."""
+    return {arg.value for node in nodes for call in ast.walk(node)
+            if isinstance(call, ast.Call) and _call_name(call) == "usefixtures"
+            for arg in call.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+
+
+def _marks(body: list[ast.stmt], decorators: list[ast.expr]) -> set[str]:
+    """The fixtures a module or a class hands to every test inside it: ``usefixtures`` in its
+    ``pytestmark`` or among the decorators of the class."""
+    assigned = [stmt.value for stmt in body if isinstance(stmt, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in stmt.targets)]
+    return _usefixtures([*assigned, *decorators])
+
+
 def scan_source(text: str, rel: str) -> tuple[list[Finding], list[_Function]]:
     """The places in one test file and a summary of its functions. A file that does not parse gives nothing."""
     try:
@@ -236,23 +257,38 @@ def scan_source(text: str, rel: str) -> tuple[list[Finding], list[_Function]]:
     findings: list[Finding] = []
     functions: list[_Function] = []
 
-    def take(node: ast.AST, owner: str) -> None:
+    def take(node: ast.AST, owner: str, marked: set[str]) -> None:
         qualname = f"{owner}.{node.name}" if owner else node.name
         _fixture, autouse = _decorated_fixture(node)
         names = {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
         names |= {child.arg for child in ast.walk(node) if isinstance(child, ast.arg)}
+        # A method helper is called as ``self.helper`` or ``cls.helper``; a real-time helper of
+        # another module may be named as ``module.Helper``.
+        names |= {child.attr for child in ast.walk(node) if isinstance(child, ast.Attribute)
+                  and (child.attr in REAL_TIME_HELPERS
+                       or isinstance(child.value, ast.Name) and child.value.id in ("self", "cls"))}
         is_test = node.name.startswith("test") and (not owner or owner.startswith("Test"))
+        names |= marked | _usefixtures(node.decorator_list)
         functions.append(_Function(qualname, is_test, autouse, frozenset(names)))
         findings.extend(_FunctionScan(rel, lines, qualname, node, constants).findings)
 
+    marked = _marks(tree.body, [])
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            take(node, "")
+            take(node, "", marked)
         elif isinstance(node, ast.ClassDef):
+            inside = marked | _marks(node.body, node.decorator_list)
             for member in node.body:
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    take(member, node.name)
+                    take(member, node.name, inside)
     return findings, functions
+
+
+def _reached_as(function: _Function) -> set[str]:
+    """The names a test reaches a helper or a fixture by: its own and, for a method of a helper
+    class, the name of the class - a test builds the object and calls the method on it."""
+    owner, _, simple = function.qualname.rpartition(".")
+    return {simple, owner} if owner and not owner.startswith("Test") else {simple}
 
 
 def _closure(seeds: set[str], functions: list[_Function]) -> set[str]:
@@ -264,7 +300,7 @@ def _closure(seeds: set[str], functions: list[_Function]) -> set[str]:
         for function in functions:
             simple = function.qualname.rsplit(".", 1)[-1]
             if not function.is_test and simple not in names and function.names & names:
-                names.add(simple)
+                names |= _reached_as(function)
                 grown = True
     return names
 
@@ -272,13 +308,14 @@ def _closure(seeds: set[str], functions: list[_Function]) -> set[str]:
 def select_tests(scanned: dict[str, tuple[list[Finding], list[_Function]]]) -> list[str]:
     """Node ids of the tests the findings belong to: a test with a finding, or a test that uses a
     helper or fixture with one (a conftest fixture counts for the tests below its folder; an autouse
-    fixture is left out, it would select everything)."""
+    fixture is left out, it would select everything), and a test that reaches one of
+    ``REAL_TIME_HELPERS`` - a helper whose wait sits in a module this scan does not read."""
     selected: set[str] = set()
     shared: list[tuple[str, set[str]]] = []  # (conftest folder, fixture names)
     per_file: dict[str, set[str]] = {}
     for rel, (findings, functions) in scanned.items():
         by_name = {function.qualname: function for function in functions}
-        seeds: set[str] = set()
+        seeds: set[str] = set(REAL_TIME_HELPERS)
         for finding in findings:
             function = by_name.get(finding.function)
             if function is None or function.autouse:
@@ -286,7 +323,7 @@ def select_tests(scanned: dict[str, tuple[list[Finding], list[_Function]]]) -> l
             if function.is_test:
                 selected.add(f"{rel}::{function.qualname.replace('.', '::')}")
             else:
-                seeds.add(function.qualname.rsplit(".", 1)[-1])
+                seeds |= _reached_as(function)
         if seeds:
             names = _closure(seeds, functions)
             per_file[rel] = names

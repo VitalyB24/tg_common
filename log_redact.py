@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 log = logging.getLogger("tg-logredact")
 
@@ -60,30 +60,38 @@ def _mask_any_token(text: str) -> str:
 
 
 def make_redactor(token: str | None = None,
-                  extra: Callable[[str], str] | None = None,
+                  extra: Callable[[str], str] | Sequence[Callable[[str], str]] | None = None,
                   *, mask: str = "<redacted>") -> Redactor:
     """Return ``redact(s) -> str``: masks the TG token URL form, the bare own
     token (if given) AND any foreign bot-token-shaped string, then applies
-    ``extra`` (a bot-specific secret scrubber). A raising ``extra`` degrades to
-    the base-masked text (warned once per redactor) — it must never take the
+    ``extra`` - a bot-specific secret scrubber, or a list / tuple of them, run
+    in the order given. A raising scrubber is skipped (warned once per scrubber
+    and redactor): the text keeps the base masking and what the other scrubbers
+    did, and the ones after it still run — it must never take the
     whole log line down with it. ``mask`` is the placeholder written in place
     of the URL token and the own token (a consumer may pin its own)."""
-    warned = [False]
+    if extra is None:
+        scrubbers: tuple[Callable[[str], str], ...] = ()
+    elif callable(extra):
+        scrubbers = (extra,)
+    else:
+        scrubbers = tuple(extra)
+    warned: set[int] = set()
 
     def redact(s: object) -> str:
         text = _BOT_URL_RE.sub(f"/bot{mask}", str(s))
         if token:
             text = text.replace(token, mask)
         text = _mask_any_token(text)
-        if extra is not None:
+        for n, scrub in enumerate(scrubbers):
             try:
-                text = extra(text)
+                text = scrub(text)
             except Exception as e:
                 # Raising out of the formatter loses EVERY record (handleError
                 # spills raw msg/args to stderr instead). The base masking has
                 # already run — degrading to it is the cheap direction.
-                if not warned[0]:
-                    warned[0] = True  # set BEFORE logging → no recursion
+                if n not in warned:
+                    warned.add(n)  # set BEFORE logging → no recursion
                     log.warning("redact: extra scrubber raised %s — falling "
                                 "back to base redaction (fix the extra "
                                 "callable)", type(e).__name__)

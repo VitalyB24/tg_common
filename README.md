@@ -201,7 +201,10 @@ index. `slow` runs the timer-dependent tests on a simulated slow CI machine,
 It needs PyYAML (in `requirements-dev.txt`), an interpreter of each matrix
 version (`--python 3.12=PATH`, a `LOCAL_CI_PYTHON_3_12` variable, a copy
 under `<root>/python/`, the `py` launcher or `python3.12` on PATH) and a root
-folder outside the repositories for its environments (`LOCAL_CI_ROOT`). The
+folder outside the repositories for its environments (`LOCAL_CI_ROOT`). An
+interpreter named with `--python` or the variable is used or refused: one
+that is missing or of another version stops the run and is never replaced
+by the next place in that list. The
 root must not sit below a folder that holds the clones: code that looks for a
 neighbouring package by walking up the tree would find the real clone there
 even when a workflow forgot to check it out. CI for this package runs on

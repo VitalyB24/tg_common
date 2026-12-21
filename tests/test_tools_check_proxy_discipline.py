@@ -37,6 +37,8 @@ BAD = (
     "    return _PROBE_UNDEFINED_GLOBAL\n"
 )
 PROXY_USER = "from pkg._bot_proxy import BotProxy\nbot = BotProxy()\n\n"
+NOTHING_TO_CHECK = ("check_proxy_discipline: no controller modules found - nothing was checked "
+                    "(a wrong package folder or pattern list?)")
 
 
 def _write(root: Path, name: str, text: str, encoding: str = "utf-8") -> Path:
@@ -178,9 +180,9 @@ def test_package_run_reports_the_count_and_a_violation_with_the_package_hint(pkg
     ]
 
 
-def test_package_run_without_modules_is_a_skip_not_a_failure(tmp_path):
+def test_package_run_without_modules_is_a_failure_not_a_pass(tmp_path):
     rc, lines = _run(tmp_path, [], layout="package", hint=PACKAGE_HINT)
-    assert rc == 0 and lines == ["check_proxy_discipline: no controller modules yet - skip"]
+    assert rc == 2 and lines == [NOTHING_TO_CHECK]
 
 
 def test_star_import_view_modules_stay_out_of_the_package_scan(pkg_root):
@@ -223,8 +225,8 @@ def test_main_package_layout_patterns_and_package(pkg_root, capsys):
                  "--pattern", "util.py", "--pattern", "views.py"]) == 1
     out = capsys.readouterr().out
     assert "util.py: _probe_bad()" in out and "check_proxy_discipline: 1 violation(s)" in out
-    assert main(["--root", str(pkg_root), "--layout", "package", "--package", "nothere"]) == 0
-    assert capsys.readouterr().out.strip() == "check_proxy_discipline: no controller modules yet - skip"
+    assert main(["--root", str(pkg_root), "--layout", "package", "--package", "nothere"]) == 2
+    assert capsys.readouterr().out.strip() == NOTHING_TO_CHECK
 
 
 def test_cli_runs_as_a_plain_script_in_isolated_mode(tmp_path):
@@ -244,8 +246,8 @@ def test_cli_runs_as_a_plain_script_in_isolated_mode(tmp_path):
     rc, out = cli("--layout", "package")
     assert rc == 2 and "--layout package needs --package NAME" in out, out
     rc, out = cli("--layout", "package", "--package", "pkg")
-    assert rc == 0, out
-    assert out.strip() == "check_proxy_discipline: no controller modules yet - skip"
+    assert rc == 2, out
+    assert out.strip() == NOTHING_TO_CHECK
     _write(tmp_path, "bad.py", BAD)
     rc, out = cli()
     assert rc == 1, out

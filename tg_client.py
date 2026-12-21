@@ -153,8 +153,8 @@ class TgClient:
         returns the parsed body of ANY status instead of raising (a body that is
         not JSON becomes ``{"ok": False, "description": "non-json response
         (status N)"}``), and then only network failures are retried or raised; a
-        reply that is not ok is logged at WARNING ("message is not modified" at
-        INFO) and returned all the same."""
+        reply that is not ok is logged at WARNING ("message is not modified" and
+        "message to delete not found" at INFO) and returned all the same."""
         if backoff not in _BACKOFFS:
             raise ValueError(f"backoff must be one of {_BACKOFFS}, not {backoff!r}")
         self._bot_ref = bot_ref
@@ -191,8 +191,9 @@ class TgClient:
         With ``raise_on_status=False`` no HTTP status raises or retries: the parsed
         body of any status (4xx and 5xx included) comes back as the dict it is, for
         the callers that judge a reply by ``.get("ok")``. An ``ok=false`` body
-        leaves one log line (INFO for the benign "message is not modified", WARNING
-        for the rest, the description redacted); a 429 waits per ``on_429`` and
+        leaves one log line (INFO for the benign "message is not modified" and
+        "message to delete not found", WARNING for the rest, the description
+        redacted); a 429 waits per ``on_429`` and
         retries while that budget lasts, then its body is returned like any other;
         a non-JSON page (a proxy / CDN error) degrades to ``{"ok": False,
         "description": "non-json response (status N)"}`` with a WARNING. A
@@ -226,9 +227,12 @@ class TgClient:
                         # The caller on this path judges the reply by .get("ok")
                         # and may drop a failure without a word: leave one line.
                         # The benign "message is not modified" of an unchanged
-                        # edit is INFO (edit_message treats it so); the rest WARNING.
+                        # edit is INFO (edit_message treats it so), and so is a
+                        # message already gone when its deletion is asked
+                        # (delete_message answers True); the rest WARNING.
                         desc = str(data.get("description") or data)
-                        note = b.log.info if "message is not modified" in desc else b.log.warning
+                        benign = "message is not modified" in desc or _DELETE_GONE in desc
+                        note = b.log.info if benign else b.log.warning
                         note("tg %s: ok=false %s %.300s", method,
                              data.get("error_code", status), b._redact(desc))
                     return data
@@ -312,12 +316,19 @@ class TgClient:
                      reply_markup: dict[str, Any] | None = None,
                      http_timeout: float | None = None,
                      retries: int | None = None) -> dict | None:
-        """editMessageText with graceful handling: a benign "not modified" → None;
-        a gone/uneditable target → fall back to a fresh send_message (so the content
-        still lands); any other HTTPError → warn + None (the warning carries the
-        API's description and the size of the edit: ``text-len``, the length of
-        ``text`` as given, and ``markup-rows``, the rows of its inline keyboard).
-        The refusal is read through ``error_description``. ``http_timeout`` /
+        """editMessageText with graceful handling. The reply of the edit comes
+        back when it went through. ``None`` covers three outcomes the caller
+        cannot tell apart by it, so it is no reason to send the text again: a
+        benign "not modified" (nothing is logged), any other refusal (a WARNING
+        with the API's description and the size of the edit: ``text-len``, the
+        length of ``text`` as given, and ``markup-rows``, the rows of its inline
+        keyboard) and a call or a fallback send that failed (an ERROR with the
+        traceback; for the call it names the same sizes). A gone/uneditable
+        target falls back to a fresh send_message, so the content still lands:
+        the reply is then the one of the NEW message, an INFO line names the old
+        one, and a caller that edits again must adopt the new ``message_id`` -
+        with the old id every later edit would send one more message. The
+        refusal is read through ``error_description``. ``http_timeout`` /
         ``retries`` apply to the edit AND the fallback send (a consumer that
         passes them must accept them in its ``send_message`` wrapper)."""
         b = self._bot_ref()
@@ -337,15 +348,20 @@ class TgClient:
                     or "message can't be edited" in body
                     or "MESSAGE_ID_INVALID" in body):
                 try:
-                    return b.send_message(chat_id, text, reply_markup=reply_markup, **knobs)
+                    sent = b.send_message(chat_id, text, reply_markup=reply_markup, **knobs)
                 except Exception:
                     b.log.exception("edit fallback send failed")
                     return None
+                # The caller gets the reply of a NEW message: say so once, or a
+                # caller that keeps the old id sends one more on every later edit.
+                b.log.info("editMessageText: target gone, sent a new message (was msg=%s)", msg_id)
+                return sent
             b.log.warning("editMessageText HTTPError: %s body=%s text-len=%d markup-rows=%s",
                           b._redact(str(e)), body[:300], len(text), _markup_rows(reply_markup))
             return None
         except Exception:
-            b.log.exception("editMessageText unexpected error")
+            b.log.exception("editMessageText unexpected error text-len=%d markup-rows=%s",
+                            len(text), _markup_rows(reply_markup))
             return None
 
     def delete_message(self, chat_id: int, msg_id: int) -> bool:
@@ -377,8 +393,9 @@ class TgClient:
         return False
 
     def answer_callback(self, cb_id: str, text: str = "") -> None:
-        """answerCallbackQuery, best-effort: a failure is logged and never raised
-        into the handler. ``text`` (the toast) is capped at the Bot API's 200
+        """answerCallbackQuery, best-effort: a failure is logged (a refusal with
+        the API's own description, read through ``error_description``) and never
+        raised into the handler. ``text`` (the toast) is capped at the Bot API's 200
         characters — 199 code points plus an ellipsis — so an over-long toast
         arrives shortened instead of as a 400 that leaves the button spinning."""
         b = self._bot_ref()
@@ -387,7 +404,11 @@ class TgClient:
         try:
             b.tg("answerCallbackQuery", callback_query_id=cb_id, text=text)
         except Exception as e:
-            b.log.warning("answerCallbackQuery failed: %s", b._redact(str(e)))
+            # The status line of an HTTPError is the same for every 400: the API's
+            # description tells a stale button press from any other refusal.
+            why = error_description(e)
+            shown = f"{e} body={why[:300]}" if why else str(e)
+            b.log.warning("answerCallbackQuery failed: %s", b._redact(shown))
 
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
         """sendChatAction, best-effort: the "typing…" / "uploading…" hint is

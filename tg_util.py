@@ -22,7 +22,8 @@ reply-keyboard labels, Russian plurals, DD.MM.YYYY dates and the Russian
 weekday / month tables in the forms the bots use - and the atomic file
 writers `atomic_write_text` / `atomic_write_json` (temp file, fsync,
 os.replace; on Windows a replace refused while another process holds the file
-is retried for a moment).
+is retried for a moment) with `remove_stale_temp_files`, which sweeps the
+temp files a writer stopped mid-way left behind.
 """
 from __future__ import annotations
 
@@ -44,6 +45,15 @@ SEP = "━━━━━━━━━━━━━━━"
 # helps.
 _WINDOWS = os.name == "nt"
 _HELD_FILE_PAUSES = (0.02, 0.04, 0.08, 0.16, 0.32)   # seconds before attempts 2-6
+
+# The temp file of an atomic writer stands next to its target under this name;
+# remove_stale_temp_files finds the leftovers by the pattern made of the same
+# template, so the two cannot drift apart.
+_TEMP_NAME = ".{target}.tmp.{pid}.{token}"
+_TEMP_TOKEN_BYTES = 4                                  # secrets.token_hex: two hex digits a byte
+_TEMP_NAME_RE = re.compile(_TEMP_NAME.replace(".", r"\.").format(
+    target=".+", pid="[0-9]+", token="[0-9a-f]{%d}" % (2 * _TEMP_TOKEN_BYTES)))
+_STALE_TEMP_AGE = 3600.0                               # seconds; no write takes an hour
 
 RU_WEEKDAYS_SHORT = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 RU_WEEKDAYS_FULL = ("понедельник", "вторник", "среда", "четверг", "пятница",
@@ -160,7 +170,8 @@ def _atomic_write(path, fill, *, encoding: str, newline: str | None) -> None:
     replace retried while Windows reports the file as held. On an error the
     temp file is removed and the error raised; the target is not touched."""
     d = os.path.dirname(os.path.abspath(path)) or "."
-    tmp = os.path.join(d, f".{os.path.basename(path)}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    tmp = os.path.join(d, _TEMP_NAME.format(target=os.path.basename(path), pid=os.getpid(),
+                                            token=secrets.token_hex(_TEMP_TOKEN_BYTES)))
     try:
         with open(tmp, "w", encoding=encoding, newline=newline) as f:
             fill(f)
@@ -202,6 +213,44 @@ def atomic_write_json(path: str, obj, *, indent: int | None = 2, ensure_ascii: b
                   encoding="utf-8", newline=None)
 
 
+def remove_stale_temp_files(directory, log, *, max_age: float = _STALE_TEMP_AGE) -> int:
+    """Remove the temp files the atomic writers left behind in `directory` and
+    return how many were removed. A writer removes its temp file itself, after
+    a write and after an error alike; one stays only when the process is
+    stopped between the write and the replace. Meant to be called once at
+    start for every folder the bot keeps its files in.
+
+    Removed is only a regular file of `directory` itself (subfolders are not
+    entered) whose name is exactly a writer's temp name - `.<target>.tmp.<pid>.`
+    and eight hex digits - and whose modification time is more than `max_age`
+    seconds old (an hour by default: no write lasts that long). The count goes
+    to `log` in one INFO line when it is not zero, a file that could not be
+    removed gets a WARNING of its own and the sweep goes on. No OSError is
+    raised: a missing folder is an empty one, a folder that cannot be listed
+    is a WARNING and 0."""
+    try:
+        with os.scandir(directory) as entries:
+            found = [e for e in entries if _TEMP_NAME_RE.fullmatch(e.name)]
+    except FileNotFoundError:
+        return 0
+    except OSError as e:
+        log.warning("stale temp files: %s not listed: %s", directory, e)
+        return 0
+    removed = 0
+    now = time.time()
+    for entry in found:
+        try:
+            if (entry.is_file(follow_symlinks=False)
+                    and now - entry.stat(follow_symlinks=False).st_mtime > max_age):
+                os.remove(entry.path)
+                removed += 1
+        except OSError as e:
+            log.warning("stale temp file %s not removed: %s", entry.path, e)
+    if removed:
+        log.info("removed %d stale temp file(s) from %s", removed, directory)
+    return removed
+
+
 def callback_message_or_ack(cb, ack) -> dict | None:
     """Shared callback preamble for the bots' handle_callback.
 
@@ -236,15 +285,28 @@ def sent_msg_id(r) -> int | None:
     return None
 
 
+# An HTML entity as outgoing text carries it: &amp; &lt; &quot; &#39; &#x27;
+_ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});")
+
+
 def tag_safe_cut(s: str, n: int) -> str:
     """Cut s[:n], but if the cut lands inside an HTML tag (orphan '<' without a
     following '>'), back up to before the '<'. Prevents TG HTML 400 'Unsupported
-    start tag' (and the literal-tag fallback that follows a parse failure)."""
+    start tag' (and the literal-tag fallback that follows a parse failure).
+    A cut that lands inside an HTML entity backs up to before its '&' the same
+    way, so no stub such as '&am' is left behind - when the text past the cut
+    completes the entity (a bare '&' of plain text is not one) and some text
+    is left in front of it (a stub beats a piece without any text)."""
     cut = s[:n]
     last_lt = cut.rfind("<")
     last_gt = cut.rfind(">")
     if last_lt > last_gt:
         cut = cut[:last_lt]
+    amp = cut.rfind("&")
+    if amp >= 0:
+        entity = _ENTITY_RE.match(s, amp)
+        if entity and entity.end() > len(cut) and _TAG_RE.sub("", cut[:amp]).strip():
+            cut = cut[:amp]
     return cut
 
 
@@ -280,6 +342,10 @@ def close_open_tags(s: str) -> str:
     return s + "".join(f"</{t}>" for t, _ in reversed(_open_tags(s)))
 
 
+# The beginning of an HTML entity that the end of a text cut short: '&', '&am', '&#3', '&#x2'.
+_ENTITY_STUB_RE = re.compile(r"&(?:#(?:[0-9]{0,7}|[xX][0-9a-fA-F]{0,6})|[a-zA-Z][a-zA-Z0-9]{0,31})?")
+
+
 def tag_safe_flush_split(buf: str) -> tuple[str, str]:
     """Split a streaming buffer into ``(head, carry)`` at a tag-safe boundary.
 
@@ -288,6 +354,11 @@ def tag_safe_flush_split(buf: str) -> tuple[str, str]:
     unclosed open tag (or a half-streamed '<') and must be prepended to the next
     buffer. Without this, an overflow flush could ship '…<b>tail' and leave a
     stray '</b>' for the next message, breaking HTML formatting across the seam.
+    An HTML entity cut short by the end of the buffer ('&am' of '&amp;') rides
+    into ``carry`` the same way and meets its rest in the next buffer - unless
+    only tags and blanks stand before it (a stub beats a piece without any
+    text; a buffer that is nothing but the stub is carried whole). An '&' of
+    plain text - one followed by anything an entity cannot go on with - stays.
 
     ``head + carry == buf`` always. If nothing is dangling, ``carry == ""``."""
     depth = 0
@@ -307,6 +378,11 @@ def tag_safe_flush_split(buf: str) -> tuple[str, str]:
         return buf[:open_start], buf[open_start:]
     # Otherwise tags are balanced; still guard a half-streamed '<' at the tail.
     head = tag_safe_cut(buf, len(buf))
+    amp = head.rfind("&")
+    if amp >= 0 and len(head) == len(buf) and _ENTITY_STUB_RE.fullmatch(head, amp):
+        # The next delta may complete the entity: its stub waits for it in the carry.
+        if amp == 0 or _TAG_RE.sub("", head[:amp]).strip():
+            head = head[:amp]
     return head, buf[len(head):]
 
 
@@ -315,21 +391,23 @@ def _close_within(body: str, limit: int) -> tuple[str, str, str]:
     own: ``(kept, chunk, reopen)`` - the prefix of ``body`` that was kept, the
     chunk to emit (that prefix plus the closers of its open tags) and the open
     tags as written, to put in front of what follows. The prefix is shortened
-    (tag-safely) when the closers would push the chunk over the limit. When
+    (at a line break or a space when one is near, else by a tag-safe hard cut)
+    when the closers would push the chunk over the limit. When
     no prefix carries text beyond its own tags within the limit, the body is
     shipped as cut, open tags and all - closing them would make no progress."""
-    kept = tag_safe_cut(body, len(body))       # never end on a half-written tag
-    while kept:
-        opened = _open_tags(kept)
-        if not opened:
-            return kept, kept, ""
-        closers = "".join(f"</{t}>" for t, _ in reversed(opened))
-        if len(kept) + len(closers) <= limit:
-            reopen = "".join(text for _, text in opened)
-            if len(kept) > len(reopen):
-                return kept, kept + closers, reopen
-            break
-        kept = tag_safe_cut(kept, limit - len(closers)) if limit > len(closers) else ""
+    for shorten in (_cut_at_line, tag_safe_cut):   # softly first; the hard cut when that ships no text
+        kept = tag_safe_cut(body, len(body))       # never end on a half-written tag
+        while kept:
+            opened = _open_tags(kept)
+            if not opened:
+                return kept, kept, ""
+            closers = "".join(f"</{t}>" for t, _ in reversed(opened))
+            if len(kept) + len(closers) <= limit:
+                reopen = "".join(text for _, text in opened)
+                if len(kept) > len(reopen):
+                    return kept, kept + closers, reopen
+                break
+            kept = shorten(kept, limit - len(closers)) if limit > len(closers) else ""
     return body, body, ""
 
 
@@ -348,6 +426,21 @@ def _rfind_outside_tags(window: str, needle: str, floor: int) -> int:
         end = lt
 
 
+def _cut_at_line(s: str, room: int) -> str:
+    """The prefix of ``s`` within ``room`` characters that ends at the last
+    line break - failing that, at the last space - outside a tag and not
+    earlier than two thirds of the room, trailing whitespace dropped; without
+    such a boundary, the tag-safe hard cut at ``room``."""
+    window = s[:room]
+    floor = room * 2 // 3
+    for needle in ("\n", " "):
+        cut = _rfind_outside_tags(window, needle, floor)
+        soft = window[:cut].rstrip() if cut >= 0 else ""
+        if soft and len(soft) >= floor:
+            return soft
+    return tag_safe_cut(s, room)
+
+
 def split_for_tg(text: str, limit: int, *, sep: str | None = None) -> list[str]:
     """Split a long message into chunks of at most ``limit`` characters.
 
@@ -358,14 +451,16 @@ def split_for_tg(text: str, limit: int, *, sep: str | None = None) -> list[str]:
     separator line; otherwise - or without such a line - a paragraph break
     (``\\n\\n``), then a line break, then a space, each not earlier than two
     thirds of the window; failing all, a tag-safe hard cut at the limit.
-    Whitespace around a cut is trimmed on both sides.
+    Whitespace around a cut is trimmed on both sides; inside ``pre`` and
+    ``code`` the indentation of the line after the cut is content and stays.
 
     Every chunk is valid HTML on its own: a span that straddles a soft cut
     moves into the next chunk whole (``tag_safe_flush_split``), and a span too
     long to move - open from the start of the chunk - is closed at the cut and
     reopened in the next chunk (the body shortened when the closers would
     overflow the limit). Each pass consumes at least one character, so the
-    split always terminates."""
+    split always terminates. A piece that holds no text - whitespace only, or
+    tags around nothing - is not emitted: Telegram takes no empty message."""
     if limit < 1:
         raise ValueError(f"limit must be at least 1, not {limit!r}")
     if len(text) <= limit:
@@ -400,10 +495,18 @@ def split_for_tg(text: str, limit: int, *, sep: str | None = None) -> list[str]:
             head, carry = tag_safe_flush_split(remaining[:cut])
             body = head.rstrip() if carry and head.strip() else remaining[:cut].rstrip()
         kept, chunk, reopen = _close_within(body, limit) if body else ("", "", "")
-        if chunk:                # never emit an all-whitespace chunk
+        if _TAG_RE.sub("", chunk).strip():       # never emit a chunk without text
             chunks.append(chunk)
-        remaining = reopen + remaining[len(kept):].lstrip()
-    if remaining:
+        tail = remaining[len(kept):]
+        if any(t in ("pre", "code") for t, _ in _open_tags(reopen)):
+            # Preformatted text: the indentation of the next line is content,
+            # so only the rest of the cut line and the blank lines go.
+            lead = len(tail) - len(tail.lstrip())
+            tail = tail[tail.rfind("\n", 0, lead) + 1:]
+        else:
+            tail = tail.lstrip()
+        remaining = reopen + tail
+    if _TAG_RE.sub("", remaining).strip():           # nor a tail of bare tags
         chunks.append(remaining)
     return chunks
 
@@ -421,8 +524,9 @@ def send_long(send, chat_id, text, *, limit: int, reply_markup=None,
 
 
 def truncate(text: str, limit: int, *, suffix: str = "\n…(обрезано)") -> str:
-    """Cap `text` to `limit` chars, tag-safe (back up out of a half-written tag AND
-    close any tag the cut left open), appending `suffix` outside the tags when cut.
+    """Cap `text` to `limit` chars, tag-safe (back up out of a half-written tag or
+    HTML entity AND close any tag the cut left open), appending `suffix` outside
+    the tags when cut.
 
     The cap is hard: closers appended by close_open_tags count against `limit`
     (a flat reserve overshot it with deeply nested tags), and a `limit` smaller

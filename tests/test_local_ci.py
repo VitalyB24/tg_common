@@ -170,7 +170,7 @@ def test_python_arguments_select_versions_and_name_interpreters():
             local_ci.parse_python_args([bad])
 
 
-def test_an_interpreter_is_looked_for_in_a_fixed_order(tmp_path, monkeypatch):
+def test_an_interpreter_is_looked_for_in_a_fixed_order_and_a_named_one_is_never_replaced(tmp_path, monkeypatch):
     def fake(folder: str) -> Path:
         exe = tmp_path / folder / "python.exe"
         exe.parent.mkdir(parents=True)
@@ -191,7 +191,8 @@ def test_an_interpreter_is_looked_for_in_a_fixed_order(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_CI_PYTHON_3_12", str(named))
     assert local_ci.find_python("3.12", root, {})[0] == named
     assert local_ci.find_python("3.12", root, {"3.12": str(given)}) == (given, "3.12.7")
-    assert local_ci.find_python("3.12", root, {"3.12": str(tmp_path / "missing.exe")})[0] == named
+    with pytest.raises(local_ci.LocalCIError, match="is not a file"):
+        local_ci.find_python("3.12", root, {"3.12": str(tmp_path / "missing.exe")})
 
 
 def test_the_running_interpreter_is_the_last_resort_and_a_wrong_version_is_no_match(tmp_path, monkeypatch):
@@ -199,7 +200,10 @@ def test_the_running_interpreter_is_the_last_resort_and_a_wrong_version_is_no_ma
     monkeypatch.setattr(local_ci.shutil, "which", lambda name: None)
     found = local_ci.find_python(VERSION, tmp_path, {})
     assert found is not None and found[1] == "%d.%d.%d" % sys.version_info[:3]
-    assert local_ci.find_python("2.6", tmp_path, {"2.6": sys.executable}) is None
+    monkeypatch.delenv("LOCAL_CI_PYTHON_2_6", raising=False)
+    assert local_ci.find_python("2.6", tmp_path, {}) is None
+    with pytest.raises(local_ci.LocalCIError, match="is not a working Python 2.6"):
+        local_ci.find_python("2.6", tmp_path, {"2.6": sys.executable})
     assert local_ci._probe_python(tmp_path / "nothing-here", VERSION) is None
 
 
@@ -239,7 +243,8 @@ def test_the_root_must_be_outside_the_repositories_and_away_from_the_other_clone
     (tmp_path / "clones" / "shared").mkdir()
     good = tmp_path / "elsewhere" / "ci-root"
     assert local_ci.check_root(good, [repo], {"shared"}) == good.resolve()
-    assert local_ci.check_root(tmp_path / "clones" / "ci-root", [repo], set()) == (tmp_path / "clones" / "ci-root")
+    with pytest.raises(local_ci.LocalCIError, match="which holds the clone of app"):
+        local_ci.check_root(tmp_path / "clones" / "ci-root", [repo], set())
     for bad, reason in ((repo.path / "ci-root", "inside the repository"),
                         (tmp_path / "clones" / "ci-root", "which contains shared"),
                         (tmp_path / "clones" / "deep" / "er" / "ci-root", "which contains shared")):

@@ -1,5 +1,8 @@
 # tg_common
 
+[![CI](https://github.com/VitalyB24/tg_common/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/VitalyB24/tg_common/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 English version: [README.md](README.md)
 
 Общий рантайм-пакет флота личных Telegram-ботов. Чистый Python (3.12 и новее), почти

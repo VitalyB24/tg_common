@@ -1,5 +1,8 @@
 # tg_common
 
+[![CI](https://github.com/VitalyB24/tg_common/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/VitalyB24/tg_common/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Русская версия: [README.ru.md](README.ru.md)
 
 The shared runtime package behind a fleet of personal Telegram bots.

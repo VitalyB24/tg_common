@@ -180,7 +180,7 @@ def test_a_method_of_some_other_object_is_not_the_helper_of_that_name():
     assert selected == ["test_waits_for_the_helper"]
 
 
-# ---------------------------------------------------------------- an autouse fixture stays out
+# ---------------------------------------------------------------- an autouse fixture is a fixture like any other
 
 AUTOUSE = """
 import pytest
@@ -199,10 +199,32 @@ def test_runs_under_it_like_every_other():
     "def test_reads_the_clock(coarse_clock):",
     '@pytest.mark.usefixtures("coarse_clock")\ndef test_reads_the_clock():',
 ], ids=["as-a-parameter", "in-usefixtures"])
-def test_an_autouse_fixture_with_a_place_selects_no_test_not_even_one_that_names_it(request_lines):
+def test_an_autouse_fixture_with_a_place_selects_the_test_that_names_it_and_no_other(request_lines):
     places, selected = _scan(AUTOUSE.format(request=request_lines))
     assert places == 1
-    assert selected == []  # it runs for every test alike: naming it does not single a test out
+    assert selected == ["test_reads_the_clock"]  # the test it only runs before is not singled out
+
+
+def test_an_autouse_fixture_of_a_conftest_selects_the_tests_below_its_folder_that_name_it():
+    selected = _select({
+        "tests/conftest.py": """
+            import pytest
+            @pytest.fixture(autouse=True)
+            def coarse_clock(monkeypatch, app):
+                monkeypatch.setattr(app, "TICK_INTERVAL", 0.01)
+            """,
+        "tests/test_case.py": """
+            def test_reads_the_clock(coarse_clock):
+                assert True
+            def test_runs_under_it_like_every_other():
+                assert True
+            """,
+        "other/test_elsewhere.py": """
+            def test_names_a_fixture_of_another_folder(coarse_clock):
+                assert True
+            """,
+    })
+    assert selected == ["tests/test_case.py::test_reads_the_clock"]
 
 
 # ---------------------------------------------------------------- a real-time helper of another module

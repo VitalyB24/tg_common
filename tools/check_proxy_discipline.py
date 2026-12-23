@@ -38,8 +38,9 @@ file is also a CLI, as a module (``python -m tg_common.tools.check_proxy_discipl
 Exit codes: 0 - clean; 1 - violations (listed per file / function / name), or - under
 ``--strict`` (``run(..., strict=True)``) - a flat-layout module skipped for its star import:
 such a module's bare globals pass unseen, and the switch makes that skip a failure instead
-of a note; 2 - nothing to check: the package layout found no controller module (a wrong
-package folder or pattern list must not read as a pass), or a wrong command line.
+of a note; 2 - nothing to check: the flat layout found no module besides the skipped ones,
+the package layout no controller module (a wrong folder or pattern list must not read as a
+pass), or a wrong command line.
 """
 from __future__ import annotations
 
@@ -292,16 +293,21 @@ def run(root: Path, files: list[Path], *, layout: str, hint: str,
     and the summary line through ``out``, and return the exit code: 0 clean,
     1 with violations, 2 with nothing to check. ``layout`` picks the flat or
     the package conventions (the star-import skip and its count are the flat
-    layout's; an empty package set is a failure with its own line and exit
-    code 2 - a wrong package folder or pattern list must not pass as clean);
+    layout's; an empty set is a failure with a line of its own and exit code
+    2 in either layout - a wrong folder or pattern list must not pass as
+    clean);
     ``hint`` ends every violation line. With ``strict`` a flat-layout skip is
     a failure too: the summary line is followed by its own line and the exit
     code is 1."""
     if layout not in LAYOUTS:
         raise ValueError(f"layout must be one of {LAYOUTS}, not {layout!r}")
-    if layout == "package" and not files:
-        out("check_proxy_discipline: no controller modules found - nothing was checked "
-            "(a wrong package folder or pattern list?)")
+    if not files:
+        if layout == "package":
+            out("check_proxy_discipline: no controller modules found - nothing was checked "
+                "(a wrong package folder or pattern list?)")
+        else:
+            out("check_proxy_discipline: no modules found - nothing was checked "
+                "(a wrong folder, or no module besides bot.py?)")
         return 2
     failures = skipped = scanned = 0
     for f in files:

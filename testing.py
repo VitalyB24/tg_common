@@ -662,8 +662,9 @@ def _sendmsg_address(args):
 
 def block_real_network(monkeypatch) -> list[str]:
     """Replace every way out of the process - a DNS lookup (getaddrinfo, the first
-    step of any requests/urllib call, and gethostbyname, gethostbyname_ex,
-    gethostbyaddr), a raw socket connect or connect_ex, a datagram sent with
+    step of any requests/urllib call, gethostbyname, gethostbyname_ex,
+    gethostbyaddr, and getnameinfo when it has to look a name up), a raw
+    socket connect or connect_ex, a datagram sent with
     sendto or with sendmsg to an explicit address, the connect and the addressed
     sendto of asyncio's proactor loop, requests.Session.request and
     urllib.request.urlopen - by a stub that records the target and raises what
@@ -687,11 +688,16 @@ def block_real_network(monkeypatch) -> list[str]:
     missing address itself. A stub whose target the platform does not have
     (sendmsg on Windows, the proactor elsewhere) is not installed.
 
-    Not closed: socket.getnameinfo (a reverse DNS lookup) and a named pipe a
-    proactor loop connects to (create_pipe_connection)."""
+    getnameinfo with NI_NUMERICHOST only formats the address it is given: no
+    lookup, not a way out, so it goes on to the real function. Any other
+    getnameinfo is a reverse DNS lookup and is blocked like the lookups above.
+
+    Not closed: a named pipe a proactor loop connects to
+    (create_pipe_connection)."""
     attempts: list[str] = []
     real_connect = socket.socket.connect
     real_socketpair = socket.socketpair
+    real_getnameinfo = socket.getnameinfo
     pairing = threading.local()
 
     def _stub(where, target_of, exc):
@@ -738,11 +744,22 @@ def block_real_network(monkeypatch) -> list[str]:
             host.encode("idna")
         return host
 
+    blocked_getnameinfo = _stub("socket.getnameinfo", lambda sockaddr, flags: sockaddr,
+                                socket.gaierror)
+
+    def getnameinfo(sockaddr, flags):
+        # With NI_NUMERICHOST the call only formats the address it is given:
+        # nothing is looked up, so it goes on to the real function.
+        if flags & socket.NI_NUMERICHOST:
+            return real_getnameinfo(sockaddr, flags)
+        return blocked_getnameinfo(sockaddr, flags)
+
     monkeypatch.setattr(socket, "getaddrinfo",
                         _stub("socket.getaddrinfo", dns_target, socket.gaierror))
     for lookup, error in (("gethostbyname", socket.gaierror), ("gethostbyname_ex", socket.gaierror),
                           ("gethostbyaddr", socket.herror)):
         monkeypatch.setattr(socket, lookup, _stub(f"socket.{lookup}", dns_target, error))
+    monkeypatch.setattr(socket, "getnameinfo", getnameinfo)
     monkeypatch.setattr(socket.socket, "connect", connect)
     monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
     monkeypatch.setattr(socket.socket, "sendto",

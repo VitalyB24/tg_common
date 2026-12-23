@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to <folder above tg_common>/bots.json (or point TG_BOTS_MANIFEST at it). Keys of 'bots' are the bot folder names; every script takes one with -Bot. 'python' is the interpreter folder (optional: PATH otherwise).",
+  "_comment": "Copy to <folder above tg_common>/bots.json (or point TG_BOTS_MANIFEST at it). Keys of 'bots' are the bot folder names; every script takes one with -Bot. 'python' is the interpreter folder (optional: PATH otherwise). 'keep_processes' (optional) lists scripts of the bot folder, by their path below it, that run as processes of their own and outlive a restart.",
   "python": "C:\\Python313",
   "bots": {
     "some-bot": {
@@ -11,7 +11,7 @@
       "launcher": { "type": "pythonw" },
       "redock": "send",
       "keyboard_python": "import json, keyboards; print(json.dumps(keyboards.kb_main(is_admin=True)))",
-      "notify": { "back_online": "Back online - restart complete.", "waiting": "Restart in progress - waiting." }
+      "notify": { "back_online": "Back online - restart complete.", "waiting": "Not back after a minute - see self-restart.log and bot.log in the bot folder." }
     },
     "another-bot": {
       "dir": "C:\\bots\\another-bot",
@@ -21,6 +21,7 @@
       "launcher": { "type": "cmd", "file": "start-bot.cmd" },
       "busy_flag": "bot-busy.flag",
       "child_processes": [ "worker.exe" ],
+      "keep_processes": [ "tools\\side_job.py" ],
       "redock": "fingerprint",
       "fingerprint_file": "kb_fingerprints.json",
       "notify": { "back_online": "Back online - restart complete." }

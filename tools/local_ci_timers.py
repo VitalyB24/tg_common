@@ -27,7 +27,9 @@ the listed tests on a simulated slow runner to see which of them really break.
 ``scan_tree`` returns the places and the node ids of the tests they belong to:
 the test itself, or every test that uses the fixture or helper holding the
 place - by its name, as a method through ``self`` or ``cls``, by the name of
-its class, or through ``usefixtures``. A helper of another module is not read:
+its class, or through ``usefixtures``. An autouse fixture is a fixture like any
+other here: it selects the tests that name it, not every test it runs before.
+A helper of another module is not read:
 a test that names one of ``REAL_TIME_HELPERS`` is selected as it is. When in
 doubt a test is selected - one run more costs seconds. Standard library only.
 """
@@ -76,7 +78,6 @@ class Finding:
 class _Function:
     qualname: str
     is_test: bool
-    autouse: bool
     names: frozenset[str]  # every name the function mentions: parameters, self.x / cls.x and usefixtures included
 
 
@@ -218,19 +219,6 @@ class _FunctionScan:
                 return
 
 
-def _decorated_fixture(node: ast.AST) -> tuple[bool, bool]:
-    """(is a pytest fixture, is autouse)."""
-    for decorator in node.decorator_list:
-        target = decorator.func if isinstance(decorator, ast.Call) else decorator
-        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", "")
-        if name == "fixture":
-            autouse = isinstance(decorator, ast.Call) and any(
-                keyword.arg == "autouse" and isinstance(keyword.value, ast.Constant) and keyword.value.value
-                for keyword in decorator.keywords)
-            return True, autouse
-    return False, False
-
-
 def _usefixtures(nodes: list[ast.AST]) -> set[str]:
     """The fixture names given to ``usefixtures(...)`` anywhere inside ``nodes``."""
     return {arg.value for node in nodes for call in ast.walk(node)
@@ -259,7 +247,6 @@ def scan_source(text: str, rel: str) -> tuple[list[Finding], list[_Function]]:
 
     def take(node: ast.AST, owner: str, marked: set[str]) -> None:
         qualname = f"{owner}.{node.name}" if owner else node.name
-        _fixture, autouse = _decorated_fixture(node)
         names = {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
         names |= {child.arg for child in ast.walk(node) if isinstance(child, ast.arg)}
         # A method helper is called as ``self.helper`` or ``cls.helper``; a real-time helper of
@@ -269,7 +256,7 @@ def scan_source(text: str, rel: str) -> tuple[list[Finding], list[_Function]]:
                        or isinstance(child.value, ast.Name) and child.value.id in ("self", "cls"))}
         is_test = node.name.startswith("test") and (not owner or owner.startswith("Test"))
         names |= marked | _usefixtures(node.decorator_list)
-        functions.append(_Function(qualname, is_test, autouse, frozenset(names)))
+        functions.append(_Function(qualname, is_test, frozenset(names)))
         findings.extend(_FunctionScan(rel, lines, qualname, node, constants).findings)
 
     marked = _marks(tree.body, [])
@@ -308,7 +295,8 @@ def _closure(seeds: set[str], functions: list[_Function]) -> set[str]:
 def select_tests(scanned: dict[str, tuple[list[Finding], list[_Function]]]) -> list[str]:
     """Node ids of the tests the findings belong to: a test with a finding, or a test that uses a
     helper or fixture with one (a conftest fixture counts for the tests below its folder; an autouse
-    fixture is left out, it would select everything), and a test that reaches one of
+    fixture counts like any other, for the tests that name it - not for every test it runs
+    before), and a test that reaches one of
     ``REAL_TIME_HELPERS`` - a helper whose wait sits in a module this scan does not read."""
     selected: set[str] = set()
     shared: list[tuple[str, set[str]]] = []  # (conftest folder, fixture names)
@@ -318,7 +306,7 @@ def select_tests(scanned: dict[str, tuple[list[Finding], list[_Function]]]) -> l
         seeds: set[str] = set(REAL_TIME_HELPERS)
         for finding in findings:
             function = by_name.get(finding.function)
-            if function is None or function.autouse:
+            if function is None:
                 continue
             if function.is_test:
                 selected.add(f"{rel}::{function.qualname.replace('.', '::')}")

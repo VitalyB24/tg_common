@@ -154,9 +154,14 @@ triggers from its admin menu, with an idle wait on the bot's busy flag),
 and reads the bot's task name, folder, environment variable names and notice
 texts from a manifest: `bots.json` in the folder above `tg_common` (or the
 path in `TG_BOTS_MANIFEST`). `deploy/bots.example.json` shows the shape; the
-real manifest is machine-specific and lives outside the repository. Scripts
-are ASCII-only, Windows PowerShell 5.1 compatible; anything shown to a user
-comes from the manifest.
+real manifest is machine-specific and lives outside the repository. The
+optional `keep_processes` key lists scripts of the bot folder that run as
+processes of their own - a side job that has to outlive a restart: such a
+process is left running when the bot is stopped and is not taken for the
+started bot. A script is named by its path below the bot folder
+(`tools\side_job.py`); a name that is only a part of that path does not
+count. The deploy scripts are ASCII-only, Windows PowerShell 5.1 compatible;
+anything shown to a user comes from the manifest.
 
 ## Development
 

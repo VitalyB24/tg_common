@@ -218,7 +218,7 @@ and the committed file set, but not what depends on the operating system.
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Author
 

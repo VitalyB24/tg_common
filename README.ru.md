@@ -216,7 +216,7 @@ Python, свежие пакеты и состав закоммиченных ф�
 
 ## Лицензия
 
-Apache-2.0 — см. [LICENSE](LICENSE).
+Apache-2.0 — см. [LICENSE](LICENSE) и [NOTICE](NOTICE).
 
 ## Автор
 

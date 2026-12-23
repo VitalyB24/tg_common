@@ -43,6 +43,11 @@ BOT_FORMS = {
     "script_in_a_subfolder": ("python.exe", PY + r' "C:\bots\some-bot\tools\job.py"'),
     "cmd_wrapper": ("cmd.exe", CMD + r' /c "C:\bots\some-bot\start-bot.cmd"'),
     "cmd_wrapper_doubled_quotes": ("cmd.exe", '"' + CMD + r'" /c ""C:\bots\some-bot\start-bot.cmd" "'),
+    # As the bots are really started: a wrapper puts two blanks after the interpreter,
+    # may carry another file name and doubled quotes, or runs under a quoted cmd.
+    "two_blanks_before_the_script": ("pythonw.exe", PYW + r'  "C:\bots\some-bot\bot.py"'),
+    "cmd_wrapper_under_another_name": ("cmd.exe", r'C:\WINDOWS\SYSTEM32\cmd.exe /c ""C:\bots\some-bot\start-later.cmd""'),
+    "cmd_wrapper_quoted_cmd": ("cmd.exe", '"' + CMD + r'" /c "C:\bots\some-bot\start-bot.cmd"'),
 }
 # Not the bot, though the folder name or a path into the folder is in the command line.
 LOOK_ALIKES = {
